@@ -138,8 +138,8 @@ def plot(draw,w,h,traces,window=None):
     if w<100 or h<100:return
     draw.rect(0,0,w,h,'#ffffff')
     if not traces:
-        draw.text(w/2,h/2-12,'导入实验谱与 FDMNES 谱图','#526277','center')
-        draw.text(w/2,h/2+15,'结构计算完成后也会自动载入原谱','#8090a1','center')
+        draw.text(w/2,h/2-12,'导入实验谱和结构，选择吸收原子','#526277','center')
+        draw.text(w/2,h/2+15,'已有计算结果也可直接导入理论谱','#8090a1','center')
         return
     left=76;right=w-44;top=42;bottom=h-60
     x0,x1=window or (min(x[0] for x,y,c,n in traces),max(x[-1] for x,y,c,n in traces))

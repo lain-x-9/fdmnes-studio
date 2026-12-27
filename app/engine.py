@@ -62,7 +62,10 @@ class Job:
         if self.abort.is_set():raise Stopped()
     def run(self):
         try:
-            self.result=self.compute() if self.kind=='run' else self.optimize()
+            if self.kind=='auto':
+                from automatic import run_auto
+                self.result=run_auto(self)
+            else:self.result=self.compute() if self.kind=='run' else self.optimize()
             self.alive()
             save(self.folder/'result.json',self.result)
             self.state.update(status='done',message='已完成',total=self.state['n'])

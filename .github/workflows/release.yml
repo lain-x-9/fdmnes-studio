@@ -5,7 +5,7 @@ on:
     paths: ['app/**', 'launchers/**', 'packaging/**', 'build.py', 'tests/**', '.github/workflows/release.yml']
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency:
   group: desktop-release
   cancel-in-progress: false
@@ -26,10 +26,45 @@ jobs:
         run: python3 build.py
       - name: Smoke-test Linux runtime
         run: build/linux/app/runtime/bin/python3.14 -I -B -c "import ctypes, tkinter; print('bundled Tk', tkinter.TkVersion)"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-packages
+          path: dist/*
+          retention-days: 3
+          if-no-files-found: error
+  windows:
+    runs-on: windows-latest
+    needs: build
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-packages
+          path: dist
+      - name: Smoke-test packaged Win32 GUI and DLL
+        shell: pwsh
+        run: |
+          $package = Get-ChildItem 'dist/*-Windows-x64.zip'
+          Expand-Archive -LiteralPath $package.FullName -DestinationPath 'smoke'
+          & '.\smoke\FDMNES-Studio\app\runtime\python.exe' -I -B -X utf8 tests/windows_smoke.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  release:
+    runs-on: ubuntu-22.04
+    needs: windows
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-packages
+          path: dist
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
           tag=v$(python3 -c 'import build; print(build.VERSION)')
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release $tag already exists; leaving it unchanged."

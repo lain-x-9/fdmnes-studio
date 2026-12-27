@@ -1,0 +1,43 @@
+"""Packaged Win32 GUI smoke test. Run with the bundled Windows interpreter."""
+import math
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+root=Path(sys.executable).resolve().parent.parent
+sys.path.insert(0,str(root))
+import desktop
+from winui import dialogs
+from quickconv import Kernel
+from model import defaults
+
+
+def fail(message,*args):
+    raise AssertionError(message)
+
+
+def smoke():
+    app=desktop.App()
+    app.w.message=fail
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            path=Path(d)/'实验谱.csv'
+            grid=list(range(-100,151))
+            values=[1/(1+math.exp(-x/3)) for x in grid]
+            path.write_text('Energy_eV,norm\n'+''.join(f'{24350+x},{y}\n' for x,y in zip(grid,values)),encoding='utf8')
+            app.drop(path)
+            assert len(app.targets)==1 and abs(app.exp.meta['e0']-24350)<2
+            app.read_structure(root/'Test-Pd.vasp')
+            assert len(dialogs)==1
+            dialog=dialogs[-1]
+            assert any(c.kind=='button' and c.get()=='开始自动拟合' and c.enabled for c in dialog.controls.values())
+            dialog.close()
+            raw='24350 46 1 1 0 0 0 1 1 = E_edge\nEnergy <xanes>\n'+''.join(f'{x} {y}\n' for x,y in zip(grid,values))
+            assert len(Kernel(raw).curve(defaults(raw)))==len(grid)
+            print('Packaged Win32 UI, automatic import, site dialog and native convolution DLL passed.')
+    finally:
+        app.w.close()
+
+
+if __name__=='__main__':smoke()

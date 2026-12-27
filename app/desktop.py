@@ -1,4 +1,4 @@
-"""FDMNES Studio 0.4.2 desktop controller (Windows Win32 / Linux Tk)."""
+"""FDMNES Studio 0.5.0 desktop controller (Windows Win32 / Linux Tk)."""
 import os,sys,time,threading,traceback,json,math,zipfile,shutil,subprocess,secrets
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
@@ -8,6 +8,7 @@ from spectra import decode
 from structures import structure,render,neighborhood
 from engine import Job,Stopped,save,conv_input
 from quickconv import Kernel
+from automatic import read_experiments,make_plan,match_edge,prepare
 if os.name=='nt':from winui import Window
 else:from tkui import Window
 
@@ -45,13 +46,16 @@ class App:
         self.note='';self.result_note='';self.config={}
         try:self.exe=engine_path(CONF.read_text(encoding='utf8').strip())
         except (OSError,ValueError):pass
+        self.targets=[];self.skipped=[];self.batch=None;self.batch_dir=None;self.labels=[]
+        self.awaiting_exp=False
         self.controls=[];w=self.w
+        self.automatic=w.check('自动拟合',True,self.mode_changed)
         self.b_structure=w.button('导入结构',self.open_structure)
-        self.b_calculate=w.button('计算设置',self.calc_dialog)
+        self.b_calculate=w.button('吸收原子',self.choose_site)
         self.b_engine=w.button('FDMNES…',self.engine_dialog)
         self.b_exp=w.button('实验谱…',lambda:self.open_spectrum('exp'))
         self.b_sim=w.button('理论谱…',lambda:self.open_spectrum('sim'))
-        self.expname=w.label('未导入 · Athena .prj / .norm / CSV')
+        self.expname=w.combo(['未导入 · .prj / .norm / CSV'],self.switch_target)
         self.simname=w.label('未导入 · 原谱 / _conv.txt / result.txt')
         self.structname=w.label('未导入结构')
         self.b_window=w.button('拟合能区…',self.window_dialog)
@@ -81,7 +85,7 @@ class App:
         def pos(c,x,y,a,b=30):c.place(x,y,a,b)
         for i,c in enumerate([self.b_structure,self.b_calculate,self.b_engine]):
             pos(c,12+i*112,12,104)
-        pos(self.structname,354,12,max(20,w-370))
+        pos(self.structname,354,12,max(20,rx-368));pos(self.automatic,rx,12,pw)
         pos(self.b_exp,12,52,100);pos(self.expname,120,52,cw-106)
         pos(self.b_sim,12,88,100);pos(self.simname,120,88,cw-106)
         self.chart_box=(12,128,cw,max(245,h-245))
@@ -104,7 +108,7 @@ class App:
         if self.exp:traces.append((self.exp.x,self.exp.y,'#254d86','实验'))
         current=self.curve()
         self.fit=None
-        if self.sim and current is not None:
+        if self.sim and current is not None and not self.unfitted_group():
             x=[e+self.params['shift'] for e in self.sim.x]
             if self.exp:
                 self.fit=compare(self.exp,self.sim,current,self.params,self.fit_window,bool(self.auto.get()))
@@ -120,8 +124,11 @@ class App:
         if hasattr(self,'score'):
             f=self.fit
             self.score.set(('NRMSE %.3f%%    R-factor %.6g    × %.5g    %d 点'%(f['nrmse'],f['R'],f['scale'],len(f['x']))) if f and f['nrmse'] is not None and f['R'] is not None else 'NRMSE —    R-factor —')
+    def unfitted_group(self):
+        if self.batch is None or not self.targets:return False
+        return not any(self.targets[row['index']] is self.exp for row in self.batch['fits'])
     def curve(self):
-        if self.sim is None:return None
+        if self.sim is None or self.unfitted_group():return None
         if self.sim.raw:
             if self.manual_sig==self.sig() and self.native:return self.native['y']
             return None
@@ -129,13 +136,15 @@ class App:
     def sig(self):return tuple(self.params[k] for k in LIMITS if k!='shift')
     def refresh(self):
         running=self.job is not None;raw=bool(self.sim and self.sim.raw)
-        self.expname.set(self.exp.name if self.exp else '未导入 · .prj / .norm / CSV')
+        self.automatic.enable(not running)
+        self.expname.enable(not running and bool(self.targets))
+        self.b_calculate.set('吸收原子' if self.automatic.get() else '计算设置')
         self.simname.set((self.sim.name+('  [原谱]' if raw else '  [已卷积 / 表格]')) if self.sim else '未导入 · 原谱 / _conv.txt / result.txt')
         self.structname.set((self.struct_path.name+' · '+str(len(self.struct['atoms']))+' atoms') if self.struct_path else '未导入结构')
         for c,on in [(self.b_structure,not running),(self.b_calculate,not running and self.struct is not None),(self.b_engine,not running),(self.b_exp,not running),(self.b_sim,not running),(self.b_window,not running and bool(self.exp or self.sim)),(self.b_stop,running),(self.b_folder,self.last_folder is not None),(self.b_reset,not running and bool(self.sim)),(self.b_search,not running and raw and self.exp is not None and self.curve() is not None and not self.invalid),(self.b_best,not running and self.best is not None)]:
             c.enable(on)
         for k,(n,e,s) in self.pfields.items():
-            on=not running and self.sim is not None and (raw or k=='shift')
+            on=not running and self.sim is not None and not self.unfitted_group() and (raw or k=='shift')
             e.enable(on);s.enable(on)
         self.auto.enable(not running)
         self.b_best.set('恢复搜索前' if self.best and all(abs(self.params[k]-self.best['params'][k])<1e-9 for k in LIMITS) and bool(self.auto.get()) else '采用最优')
@@ -148,11 +157,14 @@ class App:
             line=msg+(f'  {n}/{total}' if total else '')
         elif self.invalid:line='参数未通过检查，请核对数值范围。'
         elif self.failure:line=self.failure[:250]
+        elif self.unfitted_group():line='本组未自动拟合。请查看结果目录中的 skipped.txt。'
         elif raw and self.curve() is None:line='本地卷积计算中…'
         elif self.fit and self.fit_window and self.sim and (self.sim.x[0]+self.params['shift']>self.fit_window[0]+1e-6 or self.sim.x[-1]+self.params['shift']<self.fit_window[1]-1e-6):line='当前理论谱未完全覆盖拟合能区；评分仅使用重叠点。'
         elif self.exp and self.sim and self.fit is None:line='共同能区不足，请检查能量单位、参考点和吸收边。'
         else:line=self.note or ('已卷积结果可平移和评分。调展宽请导入原谱。' if self.sim and not raw else '准备就绪')
         if raw and self.curve() is not None and not running:line=('FDMNES 原生复核 · ' if self.native.get('backend')=='native' else '本地卷积 · ')+line
+        if not running and not self.exp and not self.sim and self.automatic.get() and not self.failure:
+            line='导入实验谱和结构，然后选择吸收原子。' if not self.struct else '结构已就绪，请导入实验谱。'
         self.status.set(line)
         self.substatus.set(('FDMNES: '+self.exe.name if self.exe else 'FDMNES: 未选择（仅结构计算 / 原生复核需要）')+'    '+self.result_note)
     def set_params(self,params):
@@ -204,14 +216,140 @@ class App:
             path=Path(p);check(path.stat().st_size<=2500000,'结构文件过大')
             text=decode(path.read_bytes());model=structure(text)
             self.struct_path=path;self.struct_text=text;self.struct=model;self.config={}
-            self.note='已读取结构；打开计算设置核对吸收原子。';self.refresh();self.calc_dialog()
+            if self.automatic.get() and self.batch is not None:
+                self.sim=None;self.batch=None;self.batch_dir=None;self.kernel=None;self.native=None
+                self.best=None;self.fit_window=None;self.cache={};self.result_note='';self.failure=None
+            self.awaiting_exp=bool(self.automatic.get() and not self.exp)
+            self.note='已读取结构，请选择吸收原子。';self.refresh()
+            if not self.awaiting_exp:self.choose_site()
         except (OSError,ValueError) as e:self.w.message(str(e),True)
+    def mode_changed(self):
+        self.awaiting_exp=False
+        self.note='自动识别实验谱、计算结构并搜索卷积。' if self.automatic.get() else '手动选择数据列和计算参数。'
+        self.refresh()
+
+    def choose_site(self):
+        if self.job:return
+        if not self.automatic.get():self.calc_dialog();return
+        if not self.struct:return
+        if not self.exp:
+            self.awaiting_exp=True;self.open_spectrum('exp');return
+        try:
+            for a in self.targets:
+                if 'derivative_e0' not in (a.meta or {}):
+                    a.meta=prepare(a,True).meta
+        except ValueError as e:
+            self.w.message(str(e)+'。可关闭自动拟合后使用计算设置。',True);return
+        m=self.struct
+        candidates={sym for sym,_ in m['atoms']}
+        matched={s for s in candidates if any(match_edge(s,a.meta['e0']) for a in self.targets)}
+        indices=sorted(range(len(m['atoms'])),key=lambda k:m['atoms'][k][0] not in matched)
+        names=[f"{i+1} · {m['atoms'][i][0]}     "+'   '.join(f'{v:.4f}' for v in m['atoms'][i][1]) for i in indices]
+        d=Window('选择吸收原子',540,277,self.w)
+        d.label('原子编号 · 元素     '+('分数坐标' if m['cell'] else '笛卡尔坐标 (Å)')).place(18,10,505,25)
+        info=d.label('');details=d.label('')
+        def selected():return indices[names.index(site.get())]+1
+        def update():
+            try:
+                plan=make_plan(m,selected(),self.targets)
+                opt=plan['options'];n=len(plan['indices'])
+                info.set(f"{plan['symbol']} {opt['edge']} 边  ·  Green  ·  3 Å  ·  −30 至 85 eV")
+                details.set(f"计算 1 次，独立拟合 {n}/{len(self.targets)} 组实验谱。")
+                go.enable(True)
+            except ValueError as e:
+                info.set(str(e));details.set('可选择其他位点，或进入手动设置。');go.enable(False)
+        def submit():
+            plan=make_plan(m,selected(),self.targets)
+            self.config=plan['options'];d.close()
+            if self.need_engine():
+                self.start('auto',dict(structure=self.struct_text,options=self.config,plan=plan,
+                    targets=self.targets,excluded=self.skipped+plan['excluded'],name=self.struct_path.name))
+        def advanced():
+            self.config['site']=selected()
+            edge=match_edge(m['atoms'][selected()-1][0],self.exp.meta['e0'])
+            if edge:self.config['edge']=edge
+            d.close();self.calc_dialog()
+        site=d.combo(names,update);site.place(18,42,504,33)
+        if 'site' in self.config:site.set(names[indices.index(self.config['site']-1)])
+        info.place(18,86,505,34);details.place(18,125,505,32)
+        d.label('本地搜索 ΔE、Gamma_max、Gaussian，自动应用每组最低误差参数。').place(18,159,505,28)
+        d.button('手动设置',advanced).place(18,207,133,42)
+        go=d.button('开始自动拟合',submit);go.place(162,207,360,42)
+        update()
+
+    def set_targets(self,targets,skipped):
+        if self.batch is not None:
+            self.fit_window=None;self.best=None;self.note='';self.result_note=''
+            self.set_params(self.initial)
+        self.targets=targets;self.skipped=skipped
+        self.batch=None;self.batch_dir=None
+        self.labels=[]
+        for i,a in enumerate(targets):
+            meta=a.meta or {}
+            label=meta.get('label') or a.name
+            energy=f"   ·   E₀ {meta['e0']:.2f} eV" if meta.get('e0') else ''
+            self.labels.append((f"{i+1}/{len(targets)}   " if len(targets)>1 else '')+label+energy)
+        if not self.sim:self.fit_window=None
+        self.expname.choices(self.labels)
+        self.switch_target()
+        if self.awaiting_exp and self.struct and self.automatic.get():
+            self.awaiting_exp=False;self.choose_site()
+
+    def switch_target(self):
+        if self.job or not self.targets or self.expname.get() not in self.labels:return
+        index=self.labels.index(self.expname.get())
+        self.exp=self.targets[index];self.best=None;self.failure=None
+        meta=self.exp.meta or {}
+        self.note=('已识别 %d 组实验谱，选择吸收原子后分别拟合。'%len(self.targets)
+                   if len(self.targets)>1 else '实验谱已就绪。')
+        self.result_note=meta.get('detail') or meta.get('signal','')
+        if meta.get('normalization')=='linear':self.result_note='已按边前与边后直线归一化'
+        if meta.get('normalization')=='appears normalized':self.result_note='谱形接近归一化，保留原始强度'
+        if self.skipped:self.result_note+=f' · 跳过 {len(self.skipped)} 条记录'
+        if self.batch is not None:
+            row=next((r for r in self.batch['fits'] if r['index']==index),None)
+            self.fit_window=None
+            if not row:
+                self.set_params(self.initial)
+                self.failure='本组未自动拟合。请查看结果目录中的 skipped.txt。'
+            else:
+                try:
+                    best=json.loads((self.batch_dir/row['folder']/'fit.json').read_text(encoding='utf8'))
+                    self.install_search(best,True)
+                except (OSError,ValueError) as e:self.failure='读取拟合记录失败：'+str(e)
+        self.refresh()
+
+    def install_search(self,best,adopt=False):
+        self.best=best;self.fit_window=tuple(best['window'])
+        for name,y,inp,out in [('params','local','input','output'),('initial','initialLocal','initialInput','initialOutput')]:
+            key=tuple(best[name][k] for k in LIMITS if k!='shift')
+            self.cache[key]=dict(y=best[y],input=best[inp],output=best[out],backend='local',native_calls=0)
+        if adopt:
+            self.auto.set(1);self.set_params(best['params'])
+        elif self.sig() in self.cache:
+            self.native=self.cache[self.sig()];self.manual_sig=self.sig();self.dirty=False
+        self.note='搜索 %d 组 · NRMSE %.3f%% → %.3f%%。'%(best['count'],best['initial']['nrmse'],best['best']['nrmse'])
+        if adopt:
+            self.note=f"已拟合 {len(self.batch['fits'])}/{len(self.targets)} 组谱 · "+self.note+'已应用。'
+        else:self.note+='可采用最优。'
+        self.result_note='触及搜索边界：'+', '.join(label for k,label,*_ in PARAMS if k in best['boundary']) if best['boundary'] else ''
+        if adopt and best.get('near_boundary'):
+            self.result_note+='  接近边界：'+', '.join(label for k,label,*_ in PARAMS if k in best['near_boundary'])
+        if adopt and self.batch.get('width_source')=='Pd K preset':self.result_note+='  Gamma_hole 使用 Pd K 预设 6.24 eV'
+        if adopt and self.batch['excluded']:self.result_note+=f" · 跳过 {len(self.batch['excluded'])} 条，见 skipped.txt"
+
     def drop(self,p):
         if self.job:return
         path=Path(p);low=path.name.lower()
         if low.endswith(('.cif','.vasp','.xyz')) or low in ('poscar','contcar'):self.read_structure(p)
         elif low.endswith(('.prj','.prj.gz','.norm','.xmu')):self.read_spectrum(p,'exp')
         elif low.endswith('.zip') or '_conv' in low or low=='result.txt':self.read_spectrum(p,'sim')
+        elif self.automatic.get() and low.endswith(('.csv','.dat','.txt','.tsv')):
+            try:
+                with path.open('rb') as f:head=decode(f.read(2048))
+                slot='sim' if re.search(r'=\s*E_edge|<xanes>',head,re.I) else 'exp'
+                self.read_spectrum(p,slot)
+            except (ValueError,OSError) as e:self.w.message(str(e),True)
         else:
             d=Window('选择数据类型',360,118,self.w)
             d.label(path.name).place(12,8,336,30)
@@ -262,6 +400,14 @@ class App:
         if self.job:return
         try:
             item=load(p,slot)
+            if slot=='exp' and self.automatic.get():
+                try:targets,skipped=read_experiments(item)
+                except ValueError as e:
+                    item['reason']=str(e)
+                    if 'groups' in item:self.group_dialog(item,slot)
+                    else:self.table_dialog(item,slot)
+                    return
+                self.set_targets(targets,skipped);return
             if 'spectrum' in item:self.accept_spectrum(slot,item['spectrum'],item.get('params'),window=item.get('window'),native=item.get('native'));return
             if 'groups' in item:self.group_dialog(item,slot);return
             if not item['ask']:self.accept_spectrum(slot,from_table(item,item['i'],item['j'],item['axis']));return
@@ -293,7 +439,7 @@ class App:
         x=d.combo(labels);x.set(labels[item['i']]);y=d.combo(labels);y.set(labels[item['j']])
         axis=d.combo(['请选择','eV','keV','相对 eV']);axis.set(item['axis'] or '请选择')
         ref=d.entry('');fields(d,[('能量列',x),('强度列',y),('能量坐标',axis),('E_edge (eV)',ref)],width=560)
-        d.label('相对能量须加对应原谱的 E_edge；绝对能量无需参考点。').place(16,178,530,31)
+        d.label(item.get('reason','相对能量须加对应原谱的 E_edge；绝对能量无需参考点。')).place(16,178,530,31)
         def read_edge():
             p=d.file('选择对应 FDMNES 原谱')
             if not p:return
@@ -311,9 +457,8 @@ class App:
         kernel=Kernel(a.raw) if slot=='sim' and a.raw else None
         self.note='';self.failure=None;self.best=None;self.result_note=''
         if slot=='exp':
-            self.exp=a
-            self.result_note=(a.meta or {}).get('detail','')
-            self.refresh();return
+            self.set_targets([a],[]);return
+        self.batch=None;self.batch_dir=None
         self.fit_window=window
         self.sim=a;self.cache={};self.native=None;self.manual_sig=None;self.kernel=kernel
         self.initial=defaults(a.raw,gh)
@@ -396,27 +541,30 @@ class App:
                         self.redraw()
                         if previous and previous.get('nrmse') is not None and self.fit and self.fit.get('nrmse') is not None:
                             self.note='复核完成：本地 NRMSE %.3f%%，原生 %.3f%%。'%(previous['nrmse'],self.fit['nrmse'])
-                    elif j.kind=='run':
+                    elif j.kind in ('run','auto'):
                         r=j.result;x,y,m=output(r['raw'],True)
                         self.accept_spectrum('sim',Spectrum(r['name'],[v+m[0] for v in x],y,r['raw'],dict(edge=m[0],z=m[1])),gh=r.get('gh'))
                         self.note='结构计算完成，可本地调参。'
-                    else:
-                        self.best=j.result
-                        self.fit_window=tuple(self.best['window'])
-                        self.note='搜索 %d 组 · NRMSE %.3f%% → %.3f%%。可采用最优。'%(self.best['count'],self.best['initial']['nrmse'],self.best['best']['nrmse'])
-                        self.result_note='最优参数触及搜索边界：'+', '.join(label for k,label,*_ in PARAMS if k in self.best['boundary']) if self.best['boundary'] else ''
-                        p=self.best['params'];key=tuple(p[k] for k in LIMITS if k!='shift')
-                        self.cache[key]=dict(y=self.best['local'],input=self.best['input'],output=self.best['output'],backend='local',native_calls=0)
-                        before=tuple(self.best['initial'][k] for k in LIMITS if k!='shift')
-                        self.cache[before]=dict(y=self.best['initialLocal'],input=self.best['initialInput'],output=self.best['initialOutput'],backend='local',native_calls=0)
-                        if before==self.sig():self.native=self.cache[before];self.manual_sig=before;self.dirty=False
+                        if j.kind=='auto':
+                            if r['fits']:
+                                self.batch=r;self.batch_dir=j.folder
+                                index=self.labels.index(self.expname.get())
+                                if not any(row['index']==index for row in r['fits']):index=r['fits'][0]['index']
+                                self.expname.set(self.labels[index]);self.switch_target()
+                            else:
+                                self.note='原谱计算完成，未自动拟合。请查看 skipped.txt。'
+                                self.result_note=r['excluded'][0] if r['excluded'] else ''
+                    else:self.install_search(j.result)
                 else:
                     self.last_folder=j.folder;self.failure=j.state.get('message','运行异常')
                     self.dirty=False
                     if status=='failed':self.w.message(self.failure+'\n\n结果目录：\n'+str(j.folder),True)
                 self.refresh()
-            if self.job:self.refresh()
-            elif self.dirty and not self.invalid and self.sim and self.sim.raw and time.monotonic()>=self.pending_at:
+            if self.job:
+                st=self.job.state
+                n,total=st.get('n',0),st.get('total',0)
+                self.status.set(st.get('message','')+(f'  {n}/{total}' if total else ''))
+            elif self.dirty and not self.invalid and self.sim and self.sim.raw and not self.unfitted_group() and time.monotonic()>=self.pending_at:
                 self.dirty=False
                 if self.curve() is None:
                     try:
