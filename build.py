@@ -10,7 +10,7 @@ import urllib.request
 import zipfile
 
 ROOT=Path(__file__).resolve().parent
-VERSION='0.5.0'
+VERSION='0.5.1'
 RUNTIMES={
     'win':('python-3.14.11-embed-amd64.zip',
            'https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip',

@@ -8,7 +8,7 @@ from statistics import median
 from edges import EDGES
 from engine import Job, LIMITS, output, save
 from model import Spectrum, defaults, from_group, from_table
-from structures import check, render
+from structures import check, render, DEFAULT_RADIUS
 
 
 def edge_position(x, y):
@@ -145,7 +145,7 @@ def make_plan(model,site,targets):
     check(groups,'边位与所选元素不匹配，请核对元素、单位和能量校准。')
     check(len(groups)==1,'同一元素有多个吸收边，请用手动设置或拆分工程。')
     edge,indices=next(iter(groups.items()))
-    options=dict(site=site,edge=edge,method='Green',radius=3.,grid='-30 0.5 60 1 85')
+    options=dict(site=site,edge=edge,method='Green',radius=DEFAULT_RADIUS,grid='-30 0.5 60 1 85')
     render(model,options)
     return dict(options=options,symbol=symbol,indices=indices,excluded=excluded)
 

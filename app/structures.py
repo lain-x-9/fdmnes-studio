@@ -5,6 +5,8 @@ import shlex
 from collections import Counter
 from itertools import product
 
+DEFAULT_RADIUS = 6.0  # Å
+
 ELEMENTS = "- H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og".split()
 def check(ok,msg):
     if not ok: raise ValueError(msg)
@@ -121,7 +123,7 @@ def structure(text):
         seen.add(coord)
     return dict(format=fmt,cell=cell,atoms=atoms,counts=dict(Counter(s for s,_ in atoms)))
 
-def neighborhood(model,site,radius=3.0):
+def neighborhood(model,site,radius=DEFAULT_RADIUS):
     """Summarize all geometric neighbors within radius, including periodic images."""
     cell=model['cell'];atoms=model['atoms']
     origin=atoms[site-1][1]

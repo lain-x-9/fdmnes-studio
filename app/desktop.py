@@ -1,11 +1,11 @@
-"""FDMNES Studio 0.5.0 desktop controller (Windows Win32 / Linux Tk)."""
+"""FDMNES Studio 0.5.1 desktop controller (Windows Win32 / Linux Tk)."""
 import os,sys,time,threading,traceback,json,math,zipfile,shutil,subprocess,secrets
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT))
 from model import *
 from spectra import decode
-from structures import structure,render,neighborhood
+from structures import structure,render,neighborhood,DEFAULT_RADIUS
 from engine import Job,Stopped,save,conv_input
 from quickconv import Kernel
 from automatic import read_experiments,make_plan,match_edge,prepare
@@ -253,7 +253,7 @@ class App:
             try:
                 plan=make_plan(m,selected(),self.targets)
                 opt=plan['options'];n=len(plan['indices'])
-                info.set(f"{plan['symbol']} {opt['edge']} 边  ·  Green  ·  3 Å  ·  −30 至 85 eV")
+                info.set(f"{plan['symbol']} {opt['edge']} 边  ·  Green  ·  {opt['radius']:g} Å  ·  −30 至 85 eV")
                 details.set(f"计算 1 次，独立拟合 {n}/{len(self.targets)} 组实验谱。")
                 go.enable(True)
             except ValueError as e:
@@ -362,7 +362,7 @@ class App:
         d=Window('计算设置',530,570,self.w);m=self.struct
         sites=[f'{i+1} · {s}' for i,(s,r) in enumerate(m['atoms'])]
         site=d.combo(sites);edge=d.combo(['K','L1','L2','L3']);method=d.combo(['Green','FDM'])
-        radius=d.entry(self.config.get('radius',3));grid=d.entry(self.config.get('grid','-20 0.5 60'))
+        radius=d.entry(self.config.get('radius',DEFAULT_RADIUS));grid=d.entry(self.config.get('grid','-20 0.5 60'))
         first=next((v for v in sites if v.endswith(' · Pd')),sites[0]);site.set(sites[self.config['site']-1] if 'site' in self.config else first)
         edge.set(self.config.get('edge','K'));method.set(self.config.get('method','Green'))
         fields(d,[('吸收位点',site),('吸收边',edge),('计算方法',method),('Radius (Å)',radius),('Range (eV)',grid)],width=530)

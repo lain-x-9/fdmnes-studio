@@ -32,6 +32,11 @@ def smoke():
             assert len(dialogs)==1
             dialog=dialogs[-1]
             assert any(c.kind=='button' and c.get()=='开始自动拟合' and c.enabled for c in dialog.controls.values())
+            assert any(c.kind=='label' and '6 Å' in c.get() for c in dialog.controls.values())
+            dialog.close()
+            app.calc_dialog()
+            dialog=dialogs[-1]
+            assert any(c.kind=='entry' and c.get()=='6.0' for c in dialog.controls.values())
             dialog.close()
             raw='24350 46 1 1 0 0 0 1 1 = E_edge\nEnergy <xanes>\n'+''.join(f'{x} {y}\n' for x,y in zip(grid,values))
             assert len(Kernel(raw).curve(defaults(raw)))==len(grid)

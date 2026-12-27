@@ -4,7 +4,7 @@ import os, csv, json, math, time, subprocess, re, threading, shutil
 from bisect import bisect_right
 from itertools import product
 from collections import OrderedDict
-from structures import structure,render,check,number,ELEMENTS
+from structures import structure,render,check,number,ELEMENTS,DEFAULT_RADIUS
 
 LIMITS=dict(gh=(.1,20),gm=(0,40),ec=(1,90),el=(.1,100),cut=(-40,40),gs=(0,8),shift=(-20,20))
 KEYS=dict(gh='Gamma_hole',gm='Gamma_max',ec='Ecent',el='Elarg',cut='E_cut')
@@ -49,7 +49,7 @@ def conv_input(p):
 def practice_input():
     return dict(practice=True,name='Pd 练习 · Test-Pd.vasp',
                 structure=Path(__file__).with_name('Test-Pd.vasp').read_text(encoding='ascii'),
-                options=dict(site=1,edge='K',method='Green',radius=3,grid='-15 2 65 5 100'))
+                options=dict(site=1,edge='K',method='Green',radius=DEFAULT_RADIUS,grid='-15 2 65 5 100'))
 
 class Stopped(Exception):pass
 class Job:

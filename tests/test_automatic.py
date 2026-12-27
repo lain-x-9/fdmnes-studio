@@ -11,7 +11,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'app'))
 from automatic import edge_position, make_plan, match_edge, read_experiments
 from engine import Job
 from model import load
-from structures import structure
+from structures import structure, render, neighborhood
 
 OFFSETS=list(range(-155,191))
 STEP=[1/(1+math.exp(-v/2.5)) for v in OFFSETS]
@@ -72,6 +72,16 @@ class Automatic(unittest.TestCase):
         self.assertEqual(sk,[]);self.assertEqual(len(targets),2)
         self.assertEqual(targets[0].x[155],7112)
         self.assertEqual(targets[0].y,STEP)
+
+    def test_default_radius_and_manual_override(self):
+        target=self.table(['energy','norm'],[(7112+x,y) for x,y in zip(OFFSETS,STEP)])
+        model=structure('2\nexample\nFe 0 0 0\nO 5 0 0\n')
+        options=make_plan(model,1,[target])['options']
+        self.assertEqual(options['radius'],6.0)
+        self.assertIn('\nRadius\n6.0\n',render(model,options)['input'])
+        self.assertEqual(neighborhood(model,1),neighborhood(model,1,6))
+        self.assertNotEqual(neighborhood(model,1),neighborhood(model,1,3))
+        self.assertIn('\nRadius\n3.0\n',render(model,dict(options,radius=3))['input'])
 
     def test_one_structure_two_fits(self):
         targets=[self.table(['energy','norm'],[(7112+x+shift,y) for x,y in zip(OFFSETS,STEP)]) for shift in (0,2)]
