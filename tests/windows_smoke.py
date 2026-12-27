@@ -26,6 +26,9 @@ def smoke():
             grid=list(range(-100,151))
             values=[1/(1+math.exp(-x/3)) for x in grid]
             path.write_text('Energy_eV,norm\n'+''.join(f'{24350+x},{y}\n' for x,y in zip(grid,values)),encoding='utf8')
+            app.xas_dialog()
+            assert len(dialogs)==1
+            dialogs[-1].close()
             app.drop(path)
             assert len(app.targets)==1 and abs(app.exp.meta['e0']-24350)<2
             app.read_structure(root/'Test-Pd.vasp')

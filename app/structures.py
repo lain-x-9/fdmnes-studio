@@ -172,6 +172,10 @@ def render(model,opts):
         n+=round(k)
     check(4<=n<=3500,'能量点数须在 4–3500 之间')
     seq=['Filout','spectrum','Range',' '.join('%g'%x for x in grid),'Radius',str(rad),'Edge',edge,'Absorber',str(idx)]
+    if 'r_self' in opts:
+        rs=number(opts['r_self'])
+        check(1<=rs<=rad,'R_self 不能大于计算半径')
+        seq+=['R_self',str(rs)]
     if method=='Green':seq+=['Green']
     for tag in ('SCF','Relativism','Quadrupole','Hedin'):
         if opts.get(tag) is True:seq.append(tag)

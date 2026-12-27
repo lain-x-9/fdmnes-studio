@@ -1,4 +1,4 @@
-FDMNES Studio 0.5.1
+FDMNES Studio 0.6.0
 Independent local interface. FDMNES itself and user data are not included.
 Desktop launcher source is provided in this directory.
 Bundled CPython 3.14.11 x86_64-unknown-linux-gnu from Astral python-build-standalone.

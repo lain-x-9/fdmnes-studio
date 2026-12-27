@@ -1,7 +1,7 @@
 """Spectrum import, parameter settings and comparison shared by desktop frontends."""
 from pathlib import Path
 from bisect import bisect_right
-import base64,csv,io,math,re
+import hashlib,base64,csv,io,math,re
 from engine import output,LIMITS
 from structures import check,number
 from spectra import read_file,numeric
@@ -14,7 +14,7 @@ PARAMS=[
  ('ec','Ecent',1,90,.1,30),
  ('el','Elarg',.1,100,.1,30),
  ('cut','E_cut',-40,40,.01,0),
- ('gs','Gaussian',0,8,.05,0)]
+ ('gs','Gaussian FWHM',0,8,.05,0)]
 def defaults(raw=None,gh=None):
     p={k:v for k,_,_,_,_,v in PARAMS}
     if raw:
@@ -30,6 +30,11 @@ class Spectrum:
     y:list
     raw:str|None=None
     meta:dict|None=None
+
+def points_digest(a):
+    import json
+    return hashlib.sha256(json.dumps([a.x,a.y]).encode()).hexdigest() if a else None
+
 
 def table(text,name):
     check(not re.match(r'\s*FDMNES\s+program\b',text,re.I) and not re.search(r'_bav(?:[.( _-]|$)',name,re.I),'这是 FDMNES 日志。请选择原谱或 _conv.txt。')
@@ -58,10 +63,11 @@ def table(text,name):
 
 def load(path,slot):
     path=Path(path);check(0<path.stat().st_size<=12000000,'仅支持 12 MB 内的非空光谱')
-    r=read_file(dict(name=path.name,bytes=base64.b64encode(path.read_bytes()).decode(),slot=slot))
+    data=path.read_bytes()
+    r=read_file(dict(name=path.name,bytes=base64.b64encode(data).decode(),slot=slot))
     if 'groups' in r:return dict(groups=r['groups'],skipped=r['skipped'],name=path.name)
     text=r['text'];name=r.get('name',path.name)
-    if slot=='sim' and not re.search(r'_conv(?:[._( ]|$)|^result|^best_native',name,re.I):
+    if slot=='sim' and not re.search(r'_conv(?:[._( ]|$)|^convolved|^result|^best_native',name,re.I):
         try:
             x,y,m=output(text,True)
         except (ValueError,IndexError):pass
@@ -84,7 +90,7 @@ def load(path,slot):
     if known and not axis:
         if min(xs)>100:axis='eV'
         elif min(xs)<=0:axis='相对 eV'
-    return dict(name=path.name,header=h,rows=rows,i=i,j=j,axis=axis,ask=len(h)!=2 or not axis or axis=='相对 eV',hint='已卷积/表格谱仅用于对比；重新卷积需要带 E_edge 的原始双列谱。' if slot=='sim' else '')
+    return dict(name=path.name,sha256=hashlib.sha256(data).hexdigest(),header=h,rows=rows,i=i,j=j,axis=axis,ask=len(h)!=2 or not axis or axis=='相对 eV',hint='已卷积/表格谱仅用于对比；重新卷积需要带 E_edge 的原始双列谱。' if slot=='sim' else '')
 
 def from_table(item,i,j,axis,ref=None):
     check(i!=j and axis in ('eV','keV','相对 eV'),'请选择正确的能量列、强度列及单位')
@@ -112,7 +118,7 @@ def interpolation(x,y,q):
     i=max(0,min(len(x)-2,bisect_right(x,q)-1))
     return y[i]+(y[i+1]-y[i])*(q-x[i])/(x[i+1]-x[i])
 
-def compare(exp,sim,ys,p,window=None,scale=True):
+def compare(exp,sim,ys,p,window=None,scale=True,project_span=None):
     x=[q+p['shift'] for q in sim.x]
     lo,hi=window or (max(exp.x[0],x[0]),min(exp.x[-1],x[-1]))
     pts=[]
@@ -123,9 +129,15 @@ def compare(exp,sim,ys,p,window=None,scale=True):
     if len(pts)<4:return None
     a,b,c=zip(*pts)
     s=max(0,sum(j*k for j,k in zip(b,c))/max(sum(k*k for k in c),1e-300)) if scale else 1.
-    f=[s*k for k in c];r=[k-j for j,k in zip(b,f)]
-    ss=sum(q*q for q in r);den=sum(q*q for q in b);span=max(b)-min(b)
-    return dict(x=a,exp=b,theory=f,residual=r,scale=s,nrmse=100*math.sqrt(ss/len(a))/span if span>1e-12 else None,R=ss/den if den>0 else None,window=(lo,hi),plot=(x,[s*k for k in ys]))
+    offset=0.
+    if project_span and scale:
+        from pd_profile import positive_affine
+        fit=positive_affine(b,c)
+        if not fit:return None
+        s,offset=fit
+    f=[s*k+offset for k in c];r=[k-j for j,k in zip(b,f)]
+    ss=sum(q*q for q in r);den=sum(q*q for q in b);span=project_span or max(b)-min(b)
+    return dict(x=a,exp=b,theory=f,residual=r,scale=s,offset=offset,nrmse=100*math.sqrt(ss/len(a))/span if span>1e-12 else None,R=ss/den if den>0 else None,window=(lo,hi),plot=(x,[s*k+offset for k in ys]))
 
 def csv_data(fit):
     s=io.StringIO();w=csv.writer(s)

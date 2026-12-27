@@ -146,8 +146,15 @@ def make_plan(model,site,targets):
     check(len(groups)==1,'同一元素有多个吸收边，请用手动设置或拆分工程。')
     edge,indices=next(iter(groups.items()))
     options=dict(site=site,edge=edge,method='Green',radius=DEFAULT_RADIUS,grid='-30 0.5 60 1 85')
+    project=any((a.meta or {}).get('verified') for a in targets)
+    if project:
+        from pd_profile import GRID
+        check(all(a.meta.get('verified') for a in targets),'请勿混合项目谱和通用谱')
+        check(symbol=='Pd' and edge=='K' and sum(s=='Pd' for s,_ in model['atoms'])==1,
+              '项目模式仅支持单 Pd 结构和 K 边')
+        options.update(radius=6.,r_self=6.,SCF=False,grid=GRID)
     render(model,options)
-    return dict(options=options,symbol=symbol,indices=indices,excluded=excluded)
+    return dict(project=project,options=options,symbol=symbol,indices=indices,excluded=excluded)
 
 
 def fit_request(a,raw,gh):
@@ -184,16 +191,23 @@ def run_auto(job):
         job.state.update(message=f"本地拟合 {k+1}/{len(plan['indices'])} · {a.name}",n=0,total=0)
         folder=wd/f'fit-{idx+1:03d}'
         try:
-            req=fit_request(a,result['raw'],result['gh'])
+            if plan.get('project'):
+                source=dict(structure_sha256=obj.get('structure_sha256'),sites=[plan['options']['site']],
+                            absorber_count=1,options=plan['options'])
+                req=dict(raw=result['raw'],exp=a,pd_source=source)
+            else:req=fit_request(a,result['raw'],result['gh'])
             folder.mkdir()
             child=Job(None,folder,'search',req)
             child.abort=job.abort
             solution=child.optimize()
             check(solution['best']['scale']>0,'未得到有效的正强度缩放')
-            solution['near_boundary']=[key for key,(low,high) in req['bounds'].items()
+            pd=solution.get('pd',{})
+            solution['near_boundary']=[key for key,(low,high) in req.get('bounds',{}).items()
                 if key not in solution['boundary'] and min(solution['params'][key]-low,high-solution['params'][key])<.01*(high-low)]
             save(folder/'fit.json',solution)
             result['fits'].append(dict(index=idx,folder=folder.name,params=solution['params'],
+                status=pd.get('status','standard'),lowest=(pd.get('lowest') or {}).get('extended_pct'),
+                selected=(pd.get('selected') or {}).get('extended_pct'),
                 initial=solution['initial']['nrmse'],nrmse=solution['best']['nrmse'],R=solution['best']['R'],
                 window=solution['window'],boundary=solution['boundary'],near=solution['near_boundary'],count=solution['count']))
         except ValueError as e:result['excluded'].append(a.name+' · '+str(e))
@@ -201,12 +215,13 @@ def run_auto(job):
     with (wd/'summary.csv').open('w',newline='',encoding='utf-8-sig') as f:
         writer=csv.writer(f)
         writer.writerow(['Group','Folder','E0_eV','Energy_min_eV','Energy_max_eV',
-                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary'])
+                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary','Status','Lowest_pct','Selected_pct'])
         for row in result['fits']:
             a=targets[row['index']]
             name=a.name
             if name.lstrip().startswith(('=','+','-','@')):name="'"+name
             writer.writerow([name,row['folder'],a.meta['e0'],*row['window'],row['initial'],row['nrmse'],
-                             row['R'],*[row['params'][k] for k in LIMITS],' '.join(row['boundary']),' '.join(row['near'])])
+                             row['R'],*[row['params'][k] for k in LIMITS],' '.join(row['boundary']),' '.join(row['near']),
+                             row['status'],row['lowest'],row['selected']])
     if result['excluded']:(wd/'skipped.txt').write_text('\n'.join(result['excluded']),encoding='utf-8')
     return result

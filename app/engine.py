@@ -39,6 +39,9 @@ def output(s,raw=False):
         a,b=map(number,line.split())
         check(not x or a>x[-1],'原谱能量必须严格递增')
         x.append(a);y.append(b)
+    # Energpho uses absolute eV. Keep the source intact and convert only once.
+    if raw and x[0]>0 and x[0]<=meta[0]<=x[-1] and x[0]>meta[0]*.5:
+        x=[v-meta[0] for v in x]
     return x,y,meta
 
 def conv_input(p):
@@ -177,6 +180,9 @@ class Job:
     def optimize(self):
         obj=self.payload;wd=self.folder
         source=obj['raw']
+        if 'pd_source' in obj:
+            from pd_fit import run_dual
+            return run_dual(self,source,obj['exp'],obj['pd_source'])
         check(source.isascii() and len(source)<1500000,'需要原始单边文本输出')
         x,y,m=output(source,True)
         grid=x;x=[v+m[0] for v in grid];exp=obj['exp']

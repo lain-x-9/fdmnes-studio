@@ -104,6 +104,11 @@ def from_zip(data,slot):
             params={k:numeric(settings['params'][k]) for k in LIMITS}
             check(all(params[k] is not None and l<=params[k]<=h for k,(l,h) in LIMITS.items()),'方案参数超出范围')
             params['auto']=settings['params'].get('auto',True) is not False
+            if settings.get('projectSpan') is not None:
+                span=numeric(settings['projectSpan'])
+                check(span is not None and span>0,'方案极差无效')
+                params['projectSpan']=span
+                params['pointsDigest']=settings.get('pointsDigest')
             restored=dict(text=raw,name='raw.txt',params=params)
             window=settings.get('comparisonWindow')
             if isinstance(window,list) and len(window)==2:

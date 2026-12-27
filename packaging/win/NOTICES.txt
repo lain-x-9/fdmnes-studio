@@ -1,4 +1,4 @@
-FDMNES Studio 0.5.1
+FDMNES Studio 0.6.0
 Independent local interface. FDMNES itself and user data are not included.
 Desktop launcher source is provided in this directory.
 CPython 3.14.11 Windows x86-64 embeddable distribution, unmodified.
