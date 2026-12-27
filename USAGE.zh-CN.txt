@@ -1,0 +1,45 @@
+FDMNES Studio 0.4.2
+
+开始使用
+1. 完整解压。Windows 双击 FDMNES-Studio.exe；Linux 桌面运行 ./FDMNES-Studio。
+   保留 app 文件夹。软件自带运行组件，不需要安装 Python、浏览器插件或数值计算库。
+   Linux 需要可用的图形桌面 / X11（WSL 使用 WSLg 或现有 X11 显示环境）。
+2. 实验谱：选择 Athena .prj、.norm 或 CSV。工程中可选择谱组和强度列。
+   理论谱：选择 FDMNES 原谱、_conv.txt、result.txt 或以前保存的卷积方案 ZIP。
+   Windows 支持拖入文件，内容不明确时可选择实验/理论谱。Linux 使用选择文件按钮。
+3. 如已有带 E_edge 的未卷积原谱，可直接拖动卷积滑块、输入参数及点击“搜索卷积”。
+   手动预览和自动搜索均在本地内存运行，完全不需要 FDMNES 可执行程序。
+   _conv.txt/result.txt 是已卷积谱，可叠图、平移和评分；重新展宽需要未卷积原谱。
+   相对能量参考点可从对应原谱的 E_edge 读取。绝对能量不要再加 E_edge。
+4. 搜索卷积：选择参数与上下界，设置轮数。默认联合搜索 ΔE、Gamma_max、Gaussian。
+   使用固定共同能窗、乘法强度缩放、粗到细扫描。评分最低的候选可点击“采用最优”，再次点击可恢复搜索前参数，对照同一能窗的误差。
+   若最佳值触及搜索边界，检查范围是否合适。结果是所筛选候选中的最低误差，不保证全局极值。
+5. 如希望复核当前参数，点“原生复核”，选择本机串行 FDMNES。软件仅对当前参数执行一次独立卷积，
+   保留原生结果与日志，显示本地预览和原生结果的 NRMSE。继续调参或搜索时恢复本地计算。
+6. 结构计算：点 导入结构，选择含完整原子列表的 P1 CIF、POSCAR/CONTCAR 或 XYZ。
+   核对吸收位点、吸收边、半径、Range、Green/FDM 等，点 提交计算。
+   非 P1 CIF 先扩展对称等价原子。主计算仍使用本机 FDMNES。
+   Windows 选择 fdmnes_win64.exe，Linux 选择 fdmnes_linux。
+7. 导出 CSV 为当前实验/理论对比；保存方案 ZIP 包含 raw.txt、conv.txt、fdmfile.txt 与 settings.json。
+   本地方案包含 preview_local.txt，原生复核方案包含 result.txt。二者均可重新导入，并恢复已保存的拟合能区；有效的原生复核曲线将原样恢复。
+   在解压后的方案目录中运行本机 FDMNES，可按 conv.txt 复核，生成独立 result.txt。
+   搜索记录目录包含 ranking.csv、comparison_local.csv、preview_local.txt、原谱及参数。
+
+本地卷积模型
+依据 FDMNES 2026 用户手册第 63–65 页，采用 E_cut 去除占据态、能量相关反正切 Lorentzian FWHM，
+之后进行 Gaussian FWHM 展宽。洛伦兹使用单边输出能量网格的能量小区间积分，尾部以最后一个
+强度值延伸 500 个末端网格步长（依据 2026 年原生程序数值测试）。高斯采用分段线性插值的解析积分
+和端点常值延拓。原生 FDMNES 的 Gaussian 积分实现可能略有差异，尤其稀疏网格、窗口边界和宽度较小时。
+故本地曲线用于快速辅助拟合，原生复核是可选的独立步骤。对不同版本、模型及非常规光谱应核对数值。
+用户原始实验数据保持不变；Athena 工程可按已有系数重建 norm，未做 flatten。
+
+2025 年 Windows FDMNES 兼容性
+结构输入与独立卷积均不生成 No_Check_Digit / Per_atom（2026 年新增）。
+默认物理模型由所选 FDMNES 版本决定，跨版本比较请保持计算版本和参数一致。Hedin 可显式勾选。
+程序在用户主目录 FDMNES-Studio-runs 建立独立计算目录，不覆盖 FDMNES 安装目录的 fdmfile.txt。
+发生错误时检查 input.txt、run.log、fdmnes_error.txt（若有）。
+
+Windows x64 使用内置 Python 与 Win32 图形控件；Linux x64 使用内置 Python/Tk。
+快速卷积模块包含在 app 中，两系统均无需额外软件。程序不打开网页，也无需联网。
+Linux 若解压工具未保留权限，可执行 chmod +x FDMNES-Studio app/runtime/bin/python3.14 后运行。
+Windows 启动程序未做代码签名。

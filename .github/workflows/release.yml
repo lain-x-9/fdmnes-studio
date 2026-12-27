@@ -1,0 +1,38 @@
+name: Build and release desktop
+on:
+  push:
+    branches: [main]
+    paths: ['app/**', 'launchers/**', 'packaging/**', 'build.py', 'tests/**', '.github/workflows/release.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: desktop-release
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc mingw-w64 python3-fonttools fonts-noto-cjk fonts-dejavu-core xvfb libx11-6 libxext6 libxrender1 libxft2
+      - name: Test local kernel
+        run: |
+          python3 build.py --kernel-only
+          python3 -m unittest discover -s tests -v
+      - name: Package Windows and Linux
+        run: python3 build.py
+      - name: Smoke-test Linux runtime
+        run: build/linux/app/runtime/bin/python3.14 -I -B -c "import ctypes, tkinter; print('bundled Tk', tkinter.TkVersion)"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          tag=v$(python3 -c 'import build; print(build.VERSION)')
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; leaving it unchanged."
+          else
+            gh release create "$tag" dist/* --target "$GITHUB_SHA" --title "FDMNES Studio ${tag#v}" --notes-file RELEASE_NOTES.md
+          fi

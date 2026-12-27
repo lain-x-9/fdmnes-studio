@@ -1,0 +1,7 @@
+FDMNES Studio 0.4.2
+Independent local interface. FDMNES itself and user data are not included.
+Desktop launcher source is provided in this directory.
+CPython 3.14.11 Windows x86-64 embeddable distribution, unmodified.
+https://www.python.org/ftp/python/3.14.11/python-3.14.11-embed-amd64.zip
+SHA256 52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964
+See runtime/LICENSE.txt and runtime/licenses/ for notices.

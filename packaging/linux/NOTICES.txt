@@ -1,0 +1,7 @@
+FDMNES Studio 0.4.2
+Independent local interface. FDMNES itself and user data are not included.
+Desktop launcher source is provided in this directory.
+Bundled CPython 3.14.11 x86_64-unknown-linux-gnu from Astral python-build-standalone.
+https://github.com/astral-sh/python-build-standalone/releases/tag/20261215
+SHA256 af8720bd1e0d71d84f3da6cbf0d8ac93fc1bc381e868f173c880.4.234bd0b19 (install_only_stripped)
+See runtime/lib/python3.14/LICENSE.txt and runtime/licenses/. Development tools, pip, IDLE and unused files omitted.
