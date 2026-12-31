@@ -1,0 +1,47 @@
+name: Check Windows release without launching it
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/windows-audit.yml']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release version without v
+        default: '0.7.0'
+        required: true
+        type: string
+      expected_sha256:
+        description: Windows ZIP SHA-256 from the original build
+        default: '36d357988fe2f65cda14448d24bb30a0dcb4750f15566fa0325eee5704fab0a8'
+        required: true
+        type: string
+permissions:
+  contents: read
+env:
+  VERSION: ${{ inputs.version || '0.7.0' }}
+  EXPECTED: ${{ inputs.expected_sha256 || '36d357988fe2f65cda14448d24bb30a0dcb4750f15566fa0325eee5704fab0a8' }}
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Compare published ZIP to build digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$EXPECTED" =~ ^[0-9a-fA-F]{64}$ ]]
+          url="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION/FDMNES-Studio-$VERSION-Windows-x64.zip"
+          mkdir scan
+          curl --fail --silent --show-error --location --proto '=https' --retry 2 "$url" -o scan/package.zip
+          sha256sum scan/package.zip
+          echo "$EXPECTED  scan/package.zip" | sha256sum -c -
+          unzip -q scan/package.zip -d scan/unpacked
+          sha256sum scan/unpacked/FDMNES-Studio/{FDMNES-Studio.exe,app/quickconv_core.dll}
+      - name: Scan ZIP and extracted files with ClamAV in an offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull clamav/clamav:stable
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --mount "type=bind,source=$PWD/scan,target=/scan,readonly" \
+            --entrypoint /bin/sh clamav/clamav:stable -ec 'clamscan --version && clamscan --recursive --infected /scan'
