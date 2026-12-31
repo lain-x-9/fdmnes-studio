@@ -6,6 +6,8 @@ FDMNES Studio 将结构输入、原生 FDMNES 计算和交互式辅助拟合集�
 
 ## 下载与使用
 
+> **Windows 0.7.0 尚未签名。** 如果 SmartScreen 显示「Windows 已保护你的电脑」，请先点「不运行」，按[下载核验说明](SECURITY.md)检查原始 ZIP 和解压目录。请保留系统安全防护。
+
 从 [Releases](https://github.com/lain-x-9/fdmnes-studio/releases) 下载系统对应的软件包并完整解压。Windows 双击 `FDMNES-Studio.exe`，Linux 在图形桌面运行 `./FDMNES-Studio`。两者均使用内置运行环境，不需要安装 Python、浏览器插件或额外数值库。Linux 需要 X11 或 WSLg 以及常规图形系统依赖。
 
 首次进行结构计算或原生复核时，选择本机安装的串行 FDMNES 可执行文件（Windows 常见文件名 `fdmnes_win64.exe`）。FDMNES 本体不包含在此项目内。
