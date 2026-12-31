@@ -32,6 +32,34 @@ jobs:
           path: dist/*
           retention-days: 3
           if-no-files-found: error
+  audit:
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: desktop-packages
+          path: dist
+      - name: Verify package checksums
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          mkdir scan
+          cp dist/*-Windows-x64.zip scan/package.zip
+          unzip -q scan/package.zip -d scan/unpacked
+      - name: Scan ZIP and extracted files with ClamAV in an offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker pull clamav/clamav:stable
+          # Only the updater has network access. It never sees the downloaded files.
+          docker volume create signatures
+          docker run --rm --mount source=signatures,target=/var/lib/clamav \
+            --entrypoint freshclam clamav/clamav:stable --stdout
+          docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --mount source=signatures,target=/var/lib/clamav,readonly \
+            --mount "type=bind,source=$PWD/scan,target=/scan,readonly" \
+            --entrypoint /bin/sh clamav/clamav:stable -ec 'clamscan --version && clamscan --fail-if-cvd-older-than=7 --recursive --infected /scan'
   windows:
     runs-on: windows-latest
     needs: build
@@ -51,7 +79,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
   release:
     runs-on: ubuntu-22.04
-    needs: windows
+    needs: [windows, audit]
     permissions:
       contents: write
     steps:

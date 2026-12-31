@@ -1,6 +1,6 @@
 """Native single-site calculation, optional native verification, and local optimization."""
 from pathlib import Path
-import os, csv, json, math, time, subprocess, re, threading, shutil
+import os, hashlib, csv, json, math, time, subprocess, re, threading, shutil
 from bisect import bisect_right
 from itertools import product
 from collections import OrderedDict
@@ -13,6 +13,17 @@ KEYS=dict(gh='Gamma_hole',gm='Gamma_max',ec='Ecent',el='Elarg',cut='E_cut')
 def save(p,obj):
     p.write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
 def txt(p,s):p.write_bytes(s.encode('utf-8'))
+
+def revision(folder):
+    for name in ('run.log','spectrum_bav.txt'):
+        try:
+            with (folder/name).open('rb') as f:
+                head=f.read(4096).decode('ascii','replace')
+        except OSError:continue
+        match=re.search(r'(?im)^\s*FDMNES program,?\s+Revision[ :]+([^\r\n]+)',head)
+        if match:return match[1].strip()[:120]
+    return None
+
 
 def memory():
     try:
@@ -140,7 +151,14 @@ class Job:
                         if r:gh=float(r[1].replace('D','E').replace('d','e'))
         gh,width_source=resolve(m,gh)
         self.state['n']=len(x)
-        answer=dict(raw=source,name=str(obj['name'])[:120]+' · '+a['symbol']+str(a['site'])+' '+a['edge'],gh=gh,width_source=width_source,edge=m[0],n=len(x))
+        version=revision(wd)
+        original=obj.get('structure_bytes') or obj['structure'].encode('utf8')
+        origin=dict(name=obj['name'],engine=self.exe.name,revision=version,
+                    options=obj['options'],structure_sha256=hashlib.sha256(original).hexdigest(),
+                    input_sha256=hashlib.sha256(a['input'].encode('ascii')).hexdigest(),
+                    raw_sha256=hashlib.sha256(source.encode('ascii')).hexdigest())
+        save(wd/'provenance.json',origin)
+        answer=dict(engine_version=version,origin=origin,structure_input=a['input'],raw=source,name=str(obj['name'])[:120]+' · '+a['symbol']+str(a['site'])+' '+a['edge'],gh=gh,width_source=width_source,edge=m[0],n=len(x))
         if obj.get('practice') is True:
             self.state.update(message='生成 Pd 练习目标谱')
             demo=wd/'synthetic'
@@ -179,7 +197,7 @@ class Job:
         txt(self.folder/'raw.txt',source)
         txt(self.folder/'fdmfile.txt','1\nconv.txt\n')
         y,s=self.convolve(p,x)
-        return dict(y=y,input=conv_input(p),output=s,backend='native',native_calls=1)
+        return dict(engine_version=revision(self.folder),y=y,input=conv_input(p),output=s,backend='native',native_calls=1)
     def optimize(self):
         obj=self.payload;wd=self.folder
         source=obj['raw']
@@ -270,12 +288,11 @@ class Job:
         with (wd/'ranking.csv').open('w',newline='',encoding='utf-8-sig') as file:
             w=csv.DictWriter(file,fieldnames=list(ans));w.writeheader();w.writerows(sorted(rows,key=lambda r:r['nrmse']))
         z=yy
-        with (wd/'comparison_local.csv').open('w',newline='',encoding='utf-8-sig') as file:
-            w=csv.writer(file);w.writerow(['Energy_eV','Synthetic' if obj.get('practice') else 'Experiment','Theory','Theory_minus_Target'])
-            for e,t in use:
-                a=e-ans['shift'];i=max(0,min(len(x)-2,bisect_right(x,a)-1))
-                c=(z[i]+(z[i+1]-z[i])*(a-x[i])/(x[i+1]-x[i]))*ans['scale']
-                w.writerow([e,t,c,c-t])
+        from model import csv_data,compare,Spectrum
+        comparison=compare(Spectrum(exp.get('name'),ex,ey),Spectrum('raw.txt',x,y),z,final,(lo,hi))
+        (wd/'comparison_local.csv').write_text(csv_data(comparison,final,'local',
+            obj.get('width_source','manual'),exp.get('name'),obj.get('theory_name','raw.txt'),
+            obj.get('practice',False)),encoding='utf-8-sig',newline='')
         def peak(xx,zz):
             ids=[i for i,a in enumerate(xx) if max(lo,m[0]+10)<=a<=min(hi,m[0]+42)]
             if len(ids)<3:return None

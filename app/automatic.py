@@ -154,6 +154,18 @@ def make_plan(model,site,targets):
     return dict(options=options,symbol=symbol,indices=indices,excluded=excluded)
 
 
+def quick_window(a,grid,m,window=None):
+    """One set of experimental samples for preview and every shift candidate."""
+    e0=a.meta['e0'];edge=m[0]
+    sl,sh=QUICK_BOUNDS['shift']
+    lo=max(a.x[0],e0-15,edge+grid[0]+sh)
+    hi=min(a.x[-1],e0+50,edge+grid[-1]+sl)
+    if window:lo,hi=max(lo,window[0]),min(hi,window[1])
+    check(lo<=e0-4 and hi>=e0+8 and sum(lo<=e<=hi for e in a.x)>=12,
+          '共同近边能区不足，建议检查校准和实验范围')
+    return lo,hi
+
+
 def fit_request(a,raw,gh=None,width_source=None,window=None):
     grid,_,m=output(raw,True)
     e0=a.meta['e0'];edge=m[0]
@@ -164,12 +176,7 @@ def fit_request(a,raw,gh=None,width_source=None,window=None):
     check(gh is not None,'缺少该元素和吸收边的核空穴宽度，请手动设置 Gamma_hole')
     p=defaults(raw,gh)
     check(p['cut']==m[6],'E_cut 超出搜索支持范围')
-    sl,sh=QUICK_BOUNDS['shift']
-    lo=max(a.x[0],e0-15,edge+grid[0]+sh)
-    hi=min(a.x[-1],e0+50,edge+grid[-1]+sl)
-    if window:lo,hi=max(lo,window[0]),min(hi,window[1])
-    check(lo<=e0-4 and hi>=e0+8 and sum(lo<=e<=hi for e in a.x)>=12,
-          '共同近边能区不足，建议检查校准和实验范围')
+    lo,hi=quick_window(a,grid,m,window)
     return dict(raw=raw,exp=dict(name=a.name,x=a.x,y=a.y,meta=a.meta),params=p,
                 bounds=dict(QUICK_BOUNDS),rounds=3,window=[lo,hi],quick=True,
                 element=symbol,edge=shell,width_source='table' if origin=='table' else (width_source or origin))
@@ -204,19 +211,19 @@ def run_auto(job):
             save(folder/'fit.json',solution)
             result['fits'].append(dict(index=idx,folder=folder.name,params=solution['params'],
                 initial=solution['initial']['nrmse'],nrmse=solution['best']['nrmse'],R=solution['best']['R'],
-                window=solution['window'],boundary=solution['boundary'],near=solution['near_boundary'],count=solution['count']))
+                window=solution['window'],boundary=solution['boundary'],near=solution['near_boundary'],count=solution['count'],points=solution['points']))
         except ValueError as e:result['excluded'].append(a.name+' · '+str(e))
     job.alive()
     with (wd/'summary.csv').open('w',newline='',encoding='utf-8-sig') as f:
         writer=csv.writer(f)
         writer.writerow(['Group','Folder','E0_eV','Energy_min_eV','Energy_max_eV',
-                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary','Element','Edge','Gamma_hole_source'])
+                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary','Element','Edge','Gamma_hole_source','Points'])
         for row in result['fits']:
             a=targets[row['index']]
             name=a.name
             if name.lstrip().startswith(('=','+','-','@')):name="'"+name
             writer.writerow([name,row['folder'],a.meta['e0'],*row['window'],row['initial'],row['nrmse'],
                              row['R'],*[row['params'][k] for k in LIMITS],' '.join(row['boundary']),' '.join(row['near']),
-                             plan['symbol'],plan['options']['edge'],result['width_source']])
+                             plan['symbol'],plan['options']['edge'],result['width_source'],row['points']])
     if result['excluded']:(wd/'skipped.txt').write_text('\n'.join(result['excluded']),encoding='utf-8')
     return result

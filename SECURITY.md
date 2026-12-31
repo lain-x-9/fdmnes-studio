@@ -4,7 +4,20 @@
 
 先点「不运行」。保留原始 ZIP，暂缓转发。不要关闭 SmartScreen、添加排除项，或用管理员权限强行启动。
 
-SmartScreen 会参考下载文件和发布者的信誉。0.7.0 的 Windows 启动器和卷积 DLL 均未签名。这个提示本身不能确定文件是否含恶意代码。如果 Windows 安全中心的「保护历史记录」有具体威胁名称，请保留隔离状态并记录名称与文件路径。
+SmartScreen 会参考下载文件和发布者的信誉。0.7.0 和 0.7.1 的 Windows 启动器和卷积 DLL 均未签名。这个提示本身不能确定文件是否含恶意代码。如果 Windows 安全中心的「保护历史记录」有具体威胁名称，请保留隔离状态并记录名称与文件路径。
+
+## 核对 0.7.1
+
+从 [0.7.1 发布页](https://github.com/lain-x-9/fdmnes-studio/releases/tag/v0.7.1) 下载 Windows ZIP 和 SHA256SUMS.txt。在同一目录的 PowerShell 中执行以下只读检查。
+
+```powershell
+$file = 'FDMNES-Studio-0.7.1-Windows-x64.zip'
+$line = @(Get-Content -LiteralPath .\SHA256SUMS.txt | Where-Object { $_.EndsWith("  $file") })
+if ($line.Count -ne 1) { throw '找不到唯一对应的校验值' }
+(Get-FileHash -LiteralPath $file -Algorithm SHA256 -ErrorAction Stop).Hash -eq ($line[0] -split ' ')[0]
+```
+
+仅当结果为 True 时文件与发布清单一致。校验不能代替发布者签名。请用本机 Defender 扫描解压目录，遇到具体威胁请保持隔离。
 
 ## 核对 0.7.0 的原始 ZIP
 

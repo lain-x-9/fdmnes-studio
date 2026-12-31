@@ -86,3 +86,11 @@ class Window:
         if self.onclose and self.onclose() is False:return
         self.root.destroy()
     def run(self):self.root.mainloop()
+    def readonly(self,text):
+        frame=ttk.Frame(self.root)
+        box=tk.Text(frame,wrap='none',font=('monospace',10))
+        for axis,side,fill in [('y','right','y'),('x','bottom','x')]:
+            bar=ttk.Scrollbar(frame,orient='vertical' if axis=='y' else 'horizontal',command=getattr(box,axis+'view'))
+            box.configure(**{axis+'scrollcommand':bar.set});bar.pack(side=side,fill=fill)
+        box.pack(expand=True,fill='both');box.insert('1.0',text);box.see('end');box.configure(state='disabled')
+        return Control(frame)

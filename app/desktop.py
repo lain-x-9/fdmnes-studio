@@ -1,15 +1,15 @@
-"""FDMNES Studio 0.7.0 desktop controller (Windows Win32 / Linux Tk)."""
+"""FDMNES Studio 0.7.1 desktop controller (Windows Win32 / Linux Tk)."""
 import os,sys,time,threading,traceback,json,math,zipfile,shutil,subprocess,secrets
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
 sys.path.insert(0,str(ROOT))
 from model import *
-from spectra import decode
+from spectra import decode,structure_name
 from structures import structure,render,neighborhood,DEFAULT_RADIUS
 from engine import Job,Stopped,save,conv_input
 from quickconv import Kernel
 from widths import identity,resolve,tabulated
-from automatic import read_experiments,make_plan,match_edge,prepare,fit_request,QUICK_BOUNDS
+from automatic import read_experiments,make_plan,match_edge,prepare,fit_request,quick_window,QUICK_BOUNDS
 if os.name=='nt':from winui import Window
 else:from tkui import Window
 
@@ -50,7 +50,11 @@ class App:
         except (OSError,ValueError):pass
         self.targets=[];self.skipped=[];self.batch=None;self.batch_dir=None;self.labels=[]
         self.awaiting_exp=False
+        self.origin=None;self.struct_bytes=None;self.log_dir=None
         self.controls=[];w=self.w
+        self.view=w.combo(['拟合区','全谱','残差'],self.redraw)
+        self.b_log=w.button('运行日志',self.show_log)
+        self.b_metrics=w.button('指标说明',self.metrics)
         self.automatic=w.check('自动拟合（取消后手动设置）',True,self.mode_changed)
         self.width_label=w.label('')
         self.b_structure=w.button('导入结构',self.open_structure)
@@ -107,12 +111,14 @@ class App:
         pos(self.b_sim,12,88,100);pos(self.simname,120,88,cw-106)
         self.chart_box=(12,128,cw,max(245,h-245))
         pos(self.b_window,12,h-108,94);pos(self.b_export,112,h-108,86);pos(self.b_bundle,204,h-108,86);pos(self.b_verify,296,h-108,108);pos(self.b_folder,410,h-108,86);pos(self.b_stop,502,h-108,64)
-        pos(self.score,12,h-72,cw,25)
+        pos(self.score,12,h-72,cw-100,25)
+        pos(self.b_metrics,rx-106,h-73,90,26)
+        pos(self.view,rx,h-108,128);pos(self.b_log,rx+134,h-108,pw-134)
         pos(self.plabel,rx,52,pw,31)
         simple=bool(self.automatic.get())
         self.width_label.visible(simple)
         if simple:pos(self.width_label,rx,84,pw,26)
-        spacing=min(91,max(73,(h-330)//3)) if simple else min(61,max(49,(h-234)//7))
+        spacing=min(91,max(73,(h-330)//3)) if simple else min(61,max(46,(h-310)//7))
         y=128 if simple else 91
         for key,_,_,_,_,_ in PARAMS:
             name,edit,bar=self.pfields[key]
@@ -126,28 +132,70 @@ class App:
         pos(self.b_best,rx,y+71,pw)
         pos(self.status,12,h-44,w-24,22);pos(self.substatus,12,h-22,w-24,20)
         self.redraw()
+    def metrics(self):
+        note='当前旧方案用保存的实验极差及原有缩放方式。' if self.project_span else 'NRMSE 用评分点的实验强度极差归一化。'
+        scale=f"当前强度倍率 ×{self.fit['scale']:.7g}，偏置 {self.fit['offset']:.5g}。\n" if self.fit else ''
+        self.w.message(scale+'评分只用标出的实验点，理论强度插值到同一能量。\n'
+            '残差 = 缩放后的理论值 − 实验值。\n'
+            'NRMSE = 残差均方根 ÷ 实验极差 × 100%。\n'
+            'R-factor = 残差平方和 ÷ 实验值平方和。\n'+note+
+            '\n搜索前后均用共同能区及自动缩放。切换视图不改变评分。')
+
+    def show_log(self):
+        if not self.log_dir:return
+        try:
+            with (self.log_dir/'run.log').open('rb') as f:
+                start=max(0,os.fstat(f.fileno()).st_size-48000);f.seek(start)
+                text=f.read().decode('utf8','replace')
+            d=Window('运行日志 · '+self.log_dir.name,740,470,self.w)
+            d.readonly(('… 仅显示末尾，完整内容见 run.log …\n' if start else '')+text).place(12,12,716,446)
+        except OSError as e:self.w.message(str(e),True)
+
+    def score_window(self):
+        if self.automatic.get() and self.exp and self.sim and self.sim.raw:
+            try:
+                a=self.exp
+                if not (a.meta or {}).get('e0'):a=prepare(a,True)
+                return quick_window(a,self.kernel.grid,self.kernel.meta,self.fit_window)
+            except ValueError:
+                return self.fit_window
+        return self.fit_window
+
     def redraw(self):
         if not hasattr(self,'chart_box'):return
-        traces=[]
+        traces=[];window=self.score_window()
         if self.exp:traces.append((self.exp.x,self.exp.y,'#254d86','实验'))
         current=self.curve()
         self.fit=None
         if self.sim and current is not None and not self.unfitted_group():
             x=[e+self.params['shift'] for e in self.sim.x]
             if self.exp:
-                self.fit=compare(self.exp,self.sim,current,self.params,self.fit_window,bool(self.auto.get()),self.project_span)
+                self.fit=compare(self.exp,self.sim,current,self.params,window,bool(self.auto.get()),self.project_span)
             if self.fit:x,y=self.fit['plot']
             else:y=current
             traces.append((x,y,'#008475','理论'))
-        view=self.fit_window
+        view=window
         if view is None and self.sim:
             x0,x1=self.sim.x[0]+self.params['shift'],self.sim.x[-1]+self.params['shift']
             if self.fit:view=(x0,x1)
             elif self.exp and (x1<self.exp.x[0] or x0>self.exp.x[-1]):view=(self.exp.x[0],self.exp.x[-1])
-        self.w.plot(*self.chart_box,lambda d,w,h:plot(d,w,h,traces,view))
-        if hasattr(self,'score'):
-            f=self.fit
-            self.score.set(('原方案 · ' if self.project_span else '')+(('NRMSE %.3f%%    R-factor %.6g    × %.5g    %d 点'%(f['nrmse'],f['R'],f['scale'],len(f['x']))) if f and f['nrmse'] is not None and f['R'] is not None else 'NRMSE —    R-factor —'))
+        f=self.fit
+        mode=self.view.get()
+        residual=bool(f and mode=='残差')
+        if residual:
+            traces=[(f['x'],f['residual'],'#b65e26','理论 − 实验')]
+            view=f['window']
+        elif mode=='全谱':view=None
+        elif f:view=f['window']
+        highlight=f['window'] if f and mode=='全谱' else None
+        self.w.plot(*self.chart_box,lambda d,w,h:plot(d,w,h,traces,view,residual,highlight))
+        if f:
+            nr='—' if f['nrmse'] is None else "%.3f%%"%f['nrmse']
+            rf='—' if f['R'] is None else "%.6g"%f['R']
+            lo,hi=f['window']
+            label='旧方案' if self.project_span else '评分' if window else '重叠'
+            self.score.set(f"{label} {lo:.2f}–{hi:.2f} eV · {len(f['x'])} 点   NRMSE {nr}   R-factor {rf}")
+        else:self.score.set('尚无可评分的共同能区' if self.exp and self.sim and current is not None else '')
     def unfitted_group(self):
         if self.batch is None or not self.targets:return False
         return not any(self.targets[row['index']] is self.exp for row in self.batch['fits'])
@@ -172,6 +220,12 @@ class App:
                 self.width_label.set(f"核空穴宽度  {self.params['gh']:g} eV  ·  {source}")
             else:self.width_label.set('已卷积谱仅支持能量平移' if self.sim else '按元素与吸收边设置核空穴宽度')
         self.automatic.enable(not running)
+        self.b_log.enable(bool(self.log_dir and (self.log_dir/'run.log').is_file()))
+        self.view.enable(bool(self.exp and self.sim))
+        if not (self.exp and self.sim):self.view.set('拟合区')
+        if self.sim and not raw:
+            self.plabel.set('已卷积或表格谱 · 仅平移和评分')
+            self.b_search.set('调整展宽请导入未卷积原谱')
         self.expname.enable(not running and bool(self.targets))
         self.b_calculate.set('吸收原子' if self.automatic.get() else '计算设置')
         self.simname.set((self.sim.name+('  [原谱]' if raw else '  [已卷积 / 表格]')) if self.sim else '未导入 · 原谱 / _conv.txt / result.txt')
@@ -197,7 +251,7 @@ class App:
         elif self.failure:line=self.failure[:250]
         elif self.unfitted_group():line='本组未自动拟合。请查看结果目录中的 skipped.txt。'
         elif raw and self.curve() is None:line='本地卷积计算中…'
-        elif self.fit and self.fit_window and self.sim and (self.sim.x[0]+self.params['shift']>self.fit_window[0]+1e-6 or self.sim.x[-1]+self.params['shift']<self.fit_window[1]-1e-6):line='当前理论谱未完全覆盖拟合能区；评分仅使用重叠点。'
+        elif self.fit and self.fit_window and self.sim and (self.sim.x[0]+self.params['shift']>self.fit['window'][0]+1e-6 or self.sim.x[-1]+self.params['shift']<self.fit['window'][1]-1e-6):line='当前理论谱未完全覆盖拟合能区；评分仅使用重叠点。'
         elif self.exp and self.sim and self.fit is None:line='共同能区不足，请检查能量单位、参考点和吸收边。'
         else:line=self.note or ('已卷积结果可平移和评分。调展宽请导入原谱。' if self.sim and not raw else '准备就绪')
         if raw and self.curve() is not None and not running:line=('FDMNES 原生复核 · ' if self.native.get('backend')=='native' else '本地卷积 · ')+line
@@ -261,7 +315,7 @@ class App:
         if self.job:return
         try:
             path=Path(p);check(path.stat().st_size<=2500000,'结构文件过大')
-            text=decode(path.read_bytes());model=structure(text)
+            data=path.read_bytes();text=decode(data);model=structure(text);self.struct_bytes=data
             self.struct_path=path;self.struct_text=text;self.struct=model;self.config={}
             if self.batch is not None or self.project_span or self.best:
                 self.project_span=None
@@ -389,7 +443,7 @@ class App:
             self.auto.set(1);self.set_params(best['params'])
         elif self.sig() in self.cache:
             self.native=self.cache[self.sig()];self.manual_sig=self.sig();self.dirty=False
-        self.note='搜索 %d 组 · NRMSE %.3f%% → %.3f%%。'%(best['count'],best['initial']['nrmse'],best['best']['nrmse'])
+        self.note='搜索 %d 组 · 同窗 %d 点 · NRMSE %.3f%% → %.3f%%。'%(best['count'],best['points'],best['initial']['nrmse'],best['best']['nrmse'])
         if adopt:
             if self.batch and len(self.targets)>1:self.note=f"已拟合 {len(self.batch['fits'])}/{len(self.targets)} 组谱 · "+self.note
             self.note+='已应用。'
@@ -402,6 +456,8 @@ class App:
         keys=set(best['boundary']+best.get('near_boundary',[]))
         if best.get('quick') and best['params']['gs']==0:keys.discard('gs')
         if not keys:return ''
+        if keys=={'gs'} and best.get('quick') and best['params']['gs']==QUICK_BOUNDS['gs'][1]:
+            return '高斯 FWHM 达到 3 eV 上限。请核对实验分辨率和结构，范围未自动扩大。'
         labels='、'.join(label for k,label,*_ in PARAMS if k in keys)
         advice='请核对能量校准与吸收边' if 'shift' in keys else '请核对实验分辨率与结构'
         return f'{labels} 接近或触及边界，{advice}。'
@@ -427,26 +483,37 @@ class App:
     def calc_dialog(self):
         if self.job:return
         if not self.struct:self.open_structure();return
-        d=Window('计算设置',530,570,self.w);m=self.struct
+        d=Window('计算设置',530,609,self.w);m=self.struct
         sites=[f'{i+1} · {s}' for i,(s,r) in enumerate(m['atoms'])]
         site=d.combo(sites);edge=d.combo(['K','L1','L2','L3']);method=d.combo(['Green','FDM'])
-        radius=d.entry(self.config.get('radius',DEFAULT_RADIUS));grid=d.entry(self.config.get('grid','-20 0.5 60'))
+        radius=d.entry(self.config.get('radius',DEFAULT_RADIUS))
+        grid=self.config.get('grid','-20 0.5 60').split()
+        segments=[d.entry(value) for value in grid[:3]]
+        tail=d.entry(' '.join(grid[3:]))
         e0=(self.exp.meta or {}).get('e0') if self.exp else None
         first=next((i for i,(sym,_) in enumerate(m['atoms']) if e0 and match_edge(sym,e0)),0)
         i=self.config.get('site',first+1)-1;site.set(sites[i])
         predicted=match_edge(m['atoms'][i][0],e0) if e0 else None
         edge.set(self.config.get('edge',predicted or 'K'));method.set(self.config.get('method','Green'))
-        fields(d,[('吸收位点',site),('吸收边',edge),('计算方法',method),('Radius (Å)',radius),('Range (eV)',grid)],width=530)
+        fields(d,[('吸收位点',site),('吸收边',edge),('计算方法',method),('Radius (Å)',radius)],width=530)
+        d.label('相对能量 (eV)').place(16,187,145,30)
+        for n,(title,control) in enumerate(zip(['起点','步长','终点'],segments)):
+            x=170+n*118
+            d.label(title).place(x,171,100,21);control.place(x,194,108,28)
+        d.label('续段（可空）').place(16,229,145,28);tail.place(170,229,108,28)
+        d.label('再填步长、终点，如 1 85').place(285,229,234,28)
         tags={k:d.check(k,self.config.get(k,False)) for k in ('SCF','Relativism','Quadrupole','Hedin')}
-        for i,c in enumerate(tags.values()):c.place(16+(i%2)*252,222+(i//2)*36,246,31)
-        screen=d.entry(self.config.get('screen',''));fields(d,[('Screening（可空）',screen)],start=298,width=530)
-        hint=d.label('默认兼容 2025 版 FDMNES。Green 计算较快。');hint.place(16,341,500,30)
-        near=d.label('');near.place(16,374,500,50)
-        def options():return dict(site=int(site.get().split(' · ')[0]),edge=edge.get(),method=method.get(),radius=float(radius.get()),grid=grid.get(),screen=screen.get(),**{k:bool(c.get()) for k,c in tags.items()})
+        for i,c in enumerate(tags.values()):c.place(16+(i%2)*252,263+(i//2)*36,246,31)
+        screen=d.entry(self.config.get('screen',''));fields(d,[('Screening（可空）',screen)],start=338,width=530)
+        hint=d.label('手动默认 −20 至 60 eV。自动延至 −30 至 85 eV，留出平移余量。');hint.place(16,379,505,30)
+        near=d.label('');near.place(16,413,500,50)
+        def options():
+            check(all(len(c.get().split())==1 for c in segments),'请分别填写起点、步长、终点')
+            return dict(site=int(site.get().split(' · ')[0]),edge=edge.get(),method=method.get(),radius=float(radius.get()),grid=' '.join([c.get().strip() for c in segments]+[tail.get().strip()]).strip(),screen=screen.get(),**{k:bool(c.get()) for k,c in tags.items()})
         def neighbor():
             try:
-                o=options();render(m,o);ns=neighborhood(m,o['site'],o['radius'])
-                near.set('半径内：'+(' / '.join(f"{v['element']}×{v['n']} ({v['nearest']:.2f} Å)" for v in ns[:5]) if ns else '无或过多'))
+                o=options();calc=render(m,o);ns=neighborhood(m,o['site'],o['radius'])
+                near.set(str(calc['n'])+' 点 · 邻居 '+(' / '.join(f"{v['element']}×{v['n']} ({v['nearest']:.2f} Å)" for v in ns[:5]) if ns else '无或过多'))
             except Exception as e:near.set(str(e))
         def inp():
             try:
@@ -460,9 +527,9 @@ class App:
                 d.close()
                 if self.need_engine():self.start('run',dict(structure=self.struct_text,options=opt,name=self.struct_path.name))
             except Exception as e:self.w.message(str(e),True)
-        d.button('检查局部配位',neighbor).place(16,432,150,32)
-        d.button('保存输入文件',inp).place(177,432,155,32)
-        d.button('提交计算',submit).place(16,491,498,45)
+        d.button('检查局部配位',neighbor).place(16,471,150,32)
+        d.button('保存输入文件',inp).place(177,471,155,32)
+        d.button('提交计算',submit).place(16,530,498,45)
         neighbor()
     def open_spectrum(self,slot):
         p=self.w.file('选择实验谱' if slot=='exp' else '选择理论谱',[('光谱与工程','*.prj *.gz *.norm *.csv *.txt *.dat *.xmu *.zip'),('所有文件','*.*')])
@@ -479,7 +546,7 @@ class App:
                     else:self.table_dialog(item,slot)
                     return
                 self.set_targets(targets,skipped);return
-            if 'spectrum' in item:self.accept_spectrum(slot,item['spectrum'],item.get('params'),window=item.get('window'),native=item.get('native'));return
+            if 'spectrum' in item:self.accept_spectrum(slot,item['spectrum'],item.get('params'),window=item.get('window'),native=item.get('native'));self.origin=item.get('origin');return
             if 'groups' in item:self.group_dialog(item,slot);return
             if not item['ask']:self.accept_spectrum(slot,from_table(item,item['i'],item['j'],item['axis']));return
             self.table_dialog(item,slot)
@@ -536,6 +603,7 @@ class App:
                 self.project_span=params['projectSpan']
                 self.result_note='已恢复原方案评分 · 正比例与偏置'
             else:self.result_note='未匹配保存时的实验点，暂用通用评分。请先导入原实验谱再打开方案。'
+        self.origin=None;self.log_dir=None;self.view.set('拟合区')
         self.sim=a;self.cache={};self.native=None;self.manual_sig=None;self.kernel=kernel
         self.initial=defaults(a.raw,gh)
         self.simple_initial=dict(self.initial)
@@ -546,6 +614,7 @@ class App:
             width,origin=resolve(kernel.meta,gh)
             self.width_source=width_source or origin
             if params:
+                self.width_source=params.get('width_source','saved')
                 self.automatic.set(0);self.configure_controls()
             elif width is None:
                 self.automatic.set(0);self.configure_controls()
@@ -556,7 +625,7 @@ class App:
     def window_dialog(self):
         if not self.exp and not self.sim:return
         d=Window('拟合能区 (eV)',450,190,self.w)
-        a=self.fit_window or ((self.sim.x[0]+self.params['shift'],self.sim.x[-1]+self.params['shift']) if self.sim else (self.exp.x[0],self.exp.x[-1]))
+        a=self.score_window() or ((self.sim.x[0]+self.params['shift'],self.sim.x[-1]+self.params['shift']) if self.sim else (self.exp.x[0],self.exp.x[-1]))
         l=d.entry(a[0]);h=d.entry(a[1]);fields(d,[('起点',l),('终点',h)],width=450)
         def clear():self.best=None;self.project_span=None;self.note='';self.result_note='';self.fit_window=None;d.close();self.refresh()
         def apply():
@@ -573,7 +642,7 @@ class App:
                 if not (a.meta or {}).get('e0'):a=prepare(a,True)
                 req=fit_request(a,self.sim.raw,self.reported_width,self.width_source,self.fit_window)
                 for key in QUICK_BOUNDS:req['params'][key]=self.params[key]
-                self.start('search',req)
+                req['theory_name']=self.sim.name;self.start('search',req)
             except ValueError as error:self.w.message(str(error),True)
             return
         d=Window('搜索卷积参数',550,540,self.w)
@@ -595,7 +664,7 @@ class App:
                 l=max(self.exp.x[0],self.sim.x[0]+sh);h=min(self.exp.x[-1],self.sim.x[-1]+sl)
                 if self.fit_window:l=max(l,self.fit_window[0]);h=min(h,self.fit_window[1])
                 check(l<h and sum(l<=x<=h for x in self.exp.x)>=8,'搜索公共能窗不足 8 点，请缩小平移范围')
-                payload=dict(raw=self.sim.raw,exp=dict(name=self.exp.name,x=self.exp.x,y=self.exp.y,meta=self.exp.meta),params=dict(self.params),window=[l,h],bounds=b,rounds=int(rounds.get()))
+                payload=dict(raw=self.sim.raw,theory_name=self.sim.name,width_source='manual' if 'gh' in b else self.current_width_source(),exp=dict(name=self.exp.name,x=self.exp.x,y=self.exp.y,meta=self.exp.meta),params=dict(self.params),window=[l,h],bounds=b,rounds=int(rounds.get()))
                 d.close();self.auto.set(1);self.start('search',payload)
             except Exception as e:d.message(str(e),True)
         d.button('开始搜索',submit).place(16,453,518,48)
@@ -605,6 +674,8 @@ class App:
     def start(self,kind,payload):
         if self.job or (kind!='search' and not self.exe):return
         try:
+            if kind in ('run','auto'):
+                payload['structure_bytes']=self.struct_bytes
             folder=make_folder(kind);job=Job(self.exe,folder,kind,payload)
             self.job=job;self.done=None;self.failure=None
             if kind in ('search','auto','run'):
@@ -614,6 +685,9 @@ class App:
                     self.project_span=None;self.fit_window=None
                     self.sim=None;self.kernel=None;self.native=None;self.cache={};self.dirty=False
             self.last_folder=folder
+            if kind!='search':self.log_dir=folder
+            if kind=='search':
+                self.fit_window=tuple(payload['window']);self.project_span=None;self.auto.set(1)
             signature=self.sig()
             def task():
                 if kind=='verify':
@@ -633,7 +707,7 @@ class App:
                 status=j.state.get('status')
                 if status=='done':
                     if j.kind=='verify':
-                        previous=compare(self.exp,self.sim,self.kernel.curve(self.params),self.params,self.fit_window,bool(self.auto.get()),self.project_span) if self.exp and self.kernel else None
+                        previous=compare(self.exp,self.sim,self.kernel.curve(self.params),self.params,self.score_window(),bool(self.auto.get()),self.project_span) if self.exp and self.kernel else None
                         if sig==self.sig():
                             self.native=j.result;self.manual_sig=sig;self.dirty=False
                         self.note='复核完成，当前显示原生 FDMNES 卷积结果。'
@@ -645,6 +719,8 @@ class App:
                     elif j.kind in ('run','auto'):
                         r=j.result;x,y,m=output(r['raw'],True)
                         self.accept_spectrum('sim',Spectrum(r['name'],[v+m[0] for v in x],y,r['raw'],dict(edge=m[0],z=m[1])),gh=r.get('gh'),width_source=r.get('width_source'))
+                        self.log_dir=j.folder
+                        self.origin=(r['origin'],self.struct_bytes,r['structure_input'].encode('ascii'))
                         self.note='结构计算完成，可本地调参。'
                         if j.kind=='auto':
                             if r['fits']:
@@ -662,6 +738,7 @@ class App:
                     if status=='failed':self.w.message(self.failure+'\n\n结果目录：\n'+str(j.folder),True)
                 self.refresh()
             if self.job:
+                self.b_log.enable(bool(self.log_dir and (self.log_dir/'run.log').is_file()))
                 st=self.job.state
                 n,total=st.get('n',0),st.get('total',0)
                 self.status.set(st.get('message','')+(f'  {n}/{total}' if total else ''))
@@ -697,21 +774,52 @@ class App:
         if self.last_folder:
             try:show_folder(self.last_folder)
             except OSError:self.w.message(str(self.last_folder))
+    def current_width_source(self):
+        if self.params['gh']!=self.initial['gh']:return 'manual'
+        return self.width_source if self.width_source!='unavailable' else 'manual'
+
+    def comparison_csv(self):
+        if self.sim.raw:
+            source=self.current_width_source()
+            return csv_data(self.fit,self.params,self.native['backend'],source,self.exp.name,self.sim.name)
+        return csv_data(self.fit,dict(shift=self.params['shift']),'table','',self.exp.name,self.sim.name)
+
     def export(self):
         if not self.fit:return
         p=self.w.file('导出当前对比',[('CSV','*.csv')],True,'comparison-native.csv' if self.native and self.native.get('backend')=='native' else 'comparison-local.csv' if self.sim and self.sim.raw else 'comparison.csv')
         if p:
-            try:Path(p).write_text(csv_data(self.fit),encoding='utf-8-sig')
+            try:Path(p).write_text(self.comparison_csv(),encoding='utf-8-sig',newline='')
             except OSError as e:self.w.message(str(e),True)
     def bundle(self):
         if self.curve() is None or not self.sim.raw:return
-        p=self.w.file('保存卷积方案',[('ZIP','*.zip')],True,'FDMNES-convolution.zip')
+        title='保存方案（含结构原件和计算输入）' if self.origin else '保存卷积方案（无结构来源）'
+        p=self.w.file(title,[('ZIP','*.zip')],True,'FDMNES-convolution.zip')
         if not p:return
+        try:self.write_bundle(p)
+        except (ValueError,OSError) as e:self.w.message(str(e),True)
+
+    def write_bundle(self,p):
         f=self.fit;backend=self.native.get('backend','local')
+        origin=self.origin[0] if self.origin else None
+        settings=dict(studio='0.7.1',params=dict(self.params,auto=bool(self.auto.get())),
+            backend=backend,native_calls=self.native.get('native_calls',0),
+            engine=origin['engine'] if origin else None,engine_version=origin['revision'] if origin else None,
+            verification_version=self.native.get('engine_version') if backend=='native' else None,
+            structure=origin,width_source=self.current_width_source(),experiment=self.exp.name if self.exp else None,
+            athena=self.exp.meta if self.exp else None,pointsDigest=points_digest(self.exp),
+            scale=f['scale'] if f else None,offset=f['offset'] if f else None,projectSpan=self.project_span,
+            comparisonWindow=list(f['window']) if f else None,points=len(f['x']) if f else 0,
+            nrmse_pct=f['nrmse'] if f else None,R_factor=f['R'] if f else None)
         with zipfile.ZipFile(p,'w',zipfile.ZIP_DEFLATED) as z:
             for name,txt in [('raw.txt',self.sim.raw),('conv.txt',self.native['input']),('result.txt' if backend=='native' else 'preview_local.txt',self.native['output']),('fdmfile.txt','1\nconv.txt\n')]:z.writestr(name,txt)
-            z.writestr('settings.json',json.dumps(dict(params=dict(self.params,auto=bool(self.auto.get())),backend=backend,native_calls=self.native.get('native_calls',0),engine=self.exe.name if self.exe else '',experiment=self.exp.name if self.exp else None,athena=self.exp.meta if self.exp else None,scale=f['scale'] if f else None,offset=f['offset'] if f else None,projectSpan=self.project_span,pointsDigest=points_digest(self.exp),comparisonWindow=list(f['window']) if f else None),ensure_ascii=False,indent=2))
-            if f:z.writestr('comparison.csv',csv_data(f))
+            if origin:
+                _,original,inp=self.origin
+                filename=structure_name(origin['name'])
+                z.writestr('structure/'+filename,original)
+                z.writestr('structure/input.txt',inp)
+                z.writestr('structure/fdmfile.txt','1\ninput.txt\n')
+            z.writestr('settings.json',json.dumps(settings,ensure_ascii=False,indent=2))
+            if f:z.writestr('comparison.csv',self.comparison_csv())
 
 def main():
     a=App();a.w.run()

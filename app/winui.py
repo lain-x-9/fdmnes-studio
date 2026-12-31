@@ -198,3 +198,7 @@ class Window:
             obj=dialogs[-1] if dialogs else self
             if not u.IsDialogMessageW(obj.h,c.byref(msg)):
                 u.TranslateMessage(c.byref(msg));u.DispatchMessageW(c.byref(msg))
+    def readonly(self,text):
+        box=self.make('log','EDIT',text.replace('\r\n','\n').replace('\n','\r\n'),0x300000|0x800|0x80|0x40|4,None,0x200)
+        SM(box.h,0xb1,-1,-1);SM(box.h,0xb6,0,65535)
+        return box

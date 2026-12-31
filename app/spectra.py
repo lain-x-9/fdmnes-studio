@@ -1,6 +1,6 @@
 """Read locally supplied spectrum tables and Athena data arrays. No project code is executed."""
-import base64, gzip, io, json, math, re, zipfile, zlib
-from structures import check
+import hashlib, base64, gzip, io, json, math, re, zipfile, zlib
+from structures import check,render,structure
 from engine import output, LIMITS, conv_input
 
 MAX_UNPACK=32000000
@@ -87,6 +87,31 @@ def project(text):
     check(groups,'工程内没有支持的 μ(E) 谱组。请用 Athena 导出 Energy 和 norm 列，χ(k) 或 R 空间不能直接用作近边谱。')
     return dict(groups=groups,skipped=skipped)
 
+def structure_name(name):
+    name=name.lower()
+    for ext in ('.cif','.xyz','.vasp'):
+        if name.endswith(ext):return 'source'+ext
+    if name in ('poscar','contcar'):return name.upper()
+    return 'source.txt'
+
+
+def saved_origin(z,settings,raw):
+    # Only restore inert, fixed-name files that reproduce the submitted input.
+    info=settings.get('structure')
+    if not isinstance(info,dict):return None
+    try:
+        key='structure/'+structure_name(info['name'])
+        if z.getinfo(key).file_size>2500000 or z.getinfo('structure/input.txt').file_size>3000000:return None
+        original=z.read(key);inp=z.read('structure/input.txt')
+        for field,data in [('structure',original),('input',inp),('raw',raw.encode('ascii'))]:
+            if hashlib.sha256(data).hexdigest()!=info[field+'_sha256']:return None
+        if render(structure(decode(original)),info['options'])['input'].encode('ascii')!=inp:return None
+        if not isinstance(info['engine'],str) or not isinstance(info.get('revision',''),(str,type(None))):return None
+        if 'revision' not in info:return None
+        return info,original,inp
+    except (KeyError,AttributeError,IndexError,TypeError,ValueError,OverflowError):return None
+
+
 def from_zip(data,slot):
     with zipfile.ZipFile(io.BytesIO(data)) as z:
         names=set(z.namelist())
@@ -103,13 +128,15 @@ def from_zip(data,slot):
             settings=json.loads(read('settings.json'))
             params={k:numeric(settings['params'][k]) for k in LIMITS}
             check(all(params[k] is not None and l<=params[k]<=h for k,(l,h) in LIMITS.items()),'方案参数超出范围')
+            source=settings.get('width_source')
+            if source in ('table','spectrum_bav.txt','manual'):params['width_source']=source
             params['auto']=settings['params'].get('auto',True) is not False
             if settings.get('projectSpan') is not None:
                 span=numeric(settings['projectSpan'])
                 check(span is not None and span>0,'方案极差无效')
                 params['projectSpan']=span
                 params['pointsDigest']=settings.get('pointsDigest')
-            restored=dict(text=raw,name='raw.txt',params=params)
+            restored=dict(text=raw,name='raw.txt',params=params,origin=saved_origin(z,settings,raw))
             window=settings.get('comparisonWindow')
             if isinstance(window,list) and len(window)==2:
                 lo,hi=map(numeric,window)
@@ -124,7 +151,7 @@ def from_zip(data,slot):
                     check(all(abs(a-b)<.002 for a,b in zip(xx,x)) or all(abs(a-b-m[0])<.02 for a,b in zip(xx,x)),'卷积谱网格不同')
                     actual=inp.split();expected=conv_input(params).split()
                     check(len(actual)==len(expected) and all(a==b or (numeric(a) is not None and numeric(b) is not None and abs(numeric(a)-numeric(b))<1e-10) for a,b in zip(actual,expected)),'卷积参数不匹配')
-                    restored['native']=dict(y=yy,input=inp,output=s,backend='native',native_calls=1)
+                    restored['native']=dict(y=yy,input=inp,output=s,backend='native',native_calls=1,engine_version=settings.get('verification_version'))
                 except (ValueError,IndexError,TypeError,KeyError):
                     pass
             return restored

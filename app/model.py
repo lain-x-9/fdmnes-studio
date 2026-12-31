@@ -74,7 +74,7 @@ def load(path,slot):
             x,y,m=output(text,True)
         except (ValueError,IndexError):pass
         else:
-            return dict(spectrum=Spectrum(path.name,[v+m[0] for v in x],y,text,dict(edge=m[0],z=m[1])),params=r.get('params'),window=r.get('window'),native=r.get('native'))
+            return dict(spectrum=Spectrum(path.name,[v+m[0] for v in x],y,text,dict(edge=m[0],z=m[1])),params=r.get('params'),origin=r.get('origin'),window=r.get('window'),native=r.get('native'))
     h,rows,meta=table(text,name)
     i=next((i for i,s in enumerate(h) if re.search(r'^e($|[_ (\[])|energy|能量',s,re.I)),0)
     if slot=='exp':
@@ -144,14 +144,28 @@ def compare(exp,sim,ys,p,window=None,scale=True,project_span=None):
     ss=sum(q*q for q in r);den=sum(q*q for q in b);span=project_span or max(b)-min(b)
     return dict(x=a,exp=b,theory=f,residual=r,scale=s,offset=offset,nrmse=100*math.sqrt(ss/len(a))/span if span>1e-12 else None,R=ss/den if den>0 else None,window=(lo,hi),plot=(x,[s*k+offset for k in ys]))
 
-def csv_data(fit):
+def csv_data(fit,params=None,backend='table',width_source='',experiment='',theory='',synthetic=False):
+    """Keep the four spectrum columns first. Write the exact scoring context alongside."""
+    def label(v):
+        value=' '.join(str(v or '').split()).replace(',','，').replace('#','＃').replace('!','！')
+        return "'"+value if value.startswith(('=','+','-','@')) else value
     s=io.StringIO();w=csv.writer(s)
-    w.writerow(['Energy_eV','Experiment','Theory','Theory_minus_Experiment'])
-    w.writerows(zip(fit['x'],fit['exp'],fit['theory'],fit['residual']))
+    cols=['Energy_eV','Synthetic' if synthetic else 'Experiment','Theory','Theory_minus_Experiment']
+    metadata=dict(Backend=backend,Experiment_source=label(experiment),Theory_source=label(theory),
+                  Window_min_eV=fit['window'][0],Window_max_eV=fit['window'][1],Points=len(fit['x']),
+                  NRMSE_pct=fit['nrmse'],R_factor=fit['R'],Scale=fit['scale'],Offset=fit.get('offset',0),
+                  Gamma_hole_source=width_source)
+    for k,name in zip(('shift','gh','gm','gs','cut','ec','el'),
+                      ('Delta_E','Gamma_hole','Gamma_max','Gaussian_FWHM','E_cut','Ecent','Elarg')):
+        metadata[name+'_eV']=(params or {}).get(k)
+    w.writerow([*cols,*metadata])
+    for row in zip(fit['x'],fit['exp'],fit['theory'],fit['residual']):
+        w.writerow([*row,*metadata.values()])
     return s.getvalue()
 
+
 # Scaled plot primitives; both desktop backends render from the same data.
-def plot(draw,w,h,traces,window=None):
+def plot(draw,w,h,traces,window=None,residual=False,highlight=None):
     if w<100 or h<100:return
     draw.rect(0,0,w,h,'#ffffff')
     if not traces:
@@ -163,10 +177,16 @@ def plot(draw,w,h,traces,window=None):
     data=[v for x,y,c,n in traces for e,v in zip(x,y) if x0<=e<=x1]
     if not data or x1<=x0:return
     y0,y1=min(data),max(data)
+    if residual:
+        limit=max(abs(y0),abs(y1),1e-12);y0,y1=-limit,limit
     if y1<=y0:y1=y0+1
     margin=(y1-y0)*.08;y0-=margin;y1+=margin
     sx=lambda x:left+(x-x0)/(x1-x0)*(right-left)
     sy=lambda y:bottom-(y-y0)/(y1-y0)*(bottom-top)
+    if highlight:
+        a,b=highlight
+        draw.rect(sx(a),top,sx(b)-sx(a),bottom-top,'#e7f6f2')
+    if residual:draw.line([(left,sy(0)),(right,sy(0))],'#81909f',1)
     for i in range(6):
         a=left+(right-left)*i/5;t=bottom-(bottom-top)*i/5
         draw.line([(a,top),(a,bottom)],'#e9edf2',1)
@@ -175,7 +195,7 @@ def plot(draw,w,h,traces,window=None):
         draw.text(left-8,t,format(y0+(y1-y0)*i/5,'.3g'),'#425365','right')
     draw.line([(left,top),(left,bottom),(right,bottom)],'#526277',1)
     draw.text((left+right)/2,h-13,'Energy (eV)','#334155','center')
-    draw.text(9,12,'μ(E)','#334155','left')
+    draw.text(9,12,'Δμ' if residual else 'μ(E)','#334155','left')
     for k,(x,y,color,name) in enumerate(traces):
         ids=[i for i,v in enumerate(x) if x0<=v<=x1]
         pts=[(sx(x[i]),sy(y[i])) for i in ids]
