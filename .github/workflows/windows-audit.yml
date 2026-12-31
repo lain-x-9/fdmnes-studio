@@ -42,6 +42,11 @@ jobs:
         run: |
           set -euo pipefail
           docker pull clamav/clamav:stable
+          # Only the updater has network access. It never sees the downloaded files.
+          docker volume create signatures
+          docker run --rm --mount source=signatures,target=/var/lib/clamav \
+            --entrypoint freshclam clamav/clamav:stable --stdout
           docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+            --mount source=signatures,target=/var/lib/clamav,readonly \
             --mount "type=bind,source=$PWD/scan,target=/scan,readonly" \
-            --entrypoint /bin/sh clamav/clamav:stable -ec 'clamscan --version && clamscan --recursive --infected /scan'
+            --entrypoint /bin/sh clamav/clamav:stable -ec 'clamscan --version && clamscan --fail-if-cvd-older-than=7 --recursive --infected /scan'
