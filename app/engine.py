@@ -6,7 +6,9 @@ from itertools import product
 from collections import OrderedDict
 from structures import structure,render,check,number,ELEMENTS,DEFAULT_RADIUS
 
-LIMITS=dict(gh=(.1,20),gm=(0,40),ec=(1,90),el=(.1,100),cut=(-40,40),gs=(0,8),shift=(-20,20))
+from widths import WIDTH_LIMITS,identity,resolve
+
+LIMITS=dict(gh=WIDTH_LIMITS,gm=(0,40),ec=(1,90),el=(.1,100),cut=(-40,40),gs=(0,8),shift=(-20,20))
 KEYS=dict(gh='Gamma_hole',gm='Gamma_max',ec='Ecent',el='Elarg',cut='E_cut')
 def save(p,obj):
     p.write_text(json.dumps(obj,ensure_ascii=False,indent=2,allow_nan=False),encoding='utf-8')
@@ -126,7 +128,7 @@ class Job:
         source=raw.read_text(encoding='ascii')
         x,y,m=output(source,True)
         check(len(x)==a['n'] and abs(x[0]-a['start'])<.01 and abs(x[-1]-a['end'])<.01,'输出能区或点数不全，请查看原谱，未自动拟合')
-        check(m[1]==ELEMENTS.index(a['symbol']),'输出吸收元素与所选原子不一致')
+        check(identity(m)==(a['symbol'],a['edge']),'原谱的元素或吸收边与计算设置不一致')
         gh=None
         bav=wd/'spectrum_bav.txt'
         if bav.exists():
@@ -134,15 +136,16 @@ class Job:
                 for line in f:
                     if obj['options'].get('SCF') and 'calculation has not converged' in line.lower():raise RuntimeError('SCF 未收敛，已保留结果，请检查 spectrum_bav.txt')
                     if 'Gamma_hole' in line:
-                        r=re.search(r'Gamma_hole\s*=\s*([\d.]+)',line)
-                        if r:gh=float(r[1])
+                        r=re.search(r'Gamma_hole\s*=\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][+-]?\d+)?)',line)
+                        if r:gh=float(r[1].replace('D','E').replace('d','e'))
+        gh,width_source=resolve(m,gh)
         self.state['n']=len(x)
-        answer=dict(raw=source,name=str(obj['name'])[:120]+' · '+a['symbol']+str(a['site'])+' '+a['edge'],gh=gh,edge=m[0],n=len(x))
+        answer=dict(raw=source,name=str(obj['name'])[:120]+' · '+a['symbol']+str(a['site'])+' '+a['edge'],gh=gh,width_source=width_source,edge=m[0],n=len(x))
         if obj.get('practice') is True:
             self.state.update(message='生成 Pd 练习目标谱')
             demo=wd/'synthetic'
             demo.mkdir()
-            params=dict(gh=gh or 6.24,gm=14,ec=30,el=30,cut=m[6],gs=0,shift=2)
+            params=dict(gh=gh,gm=14,ec=30,el=30,cut=m[6],gs=0,shift=2)
             helper=Job(self.exe,demo,'convolve',dict(raw=source,params=params))
             helper.abort=self.abort
             v=helper.manual()['y']
@@ -180,9 +183,6 @@ class Job:
     def optimize(self):
         obj=self.payload;wd=self.folder
         source=obj['raw']
-        if 'pd_source' in obj:
-            from pd_fit import run_dual
-            return run_dual(self,source,obj['exp'],obj['pd_source'])
         check(source.isascii() and len(source)<1500000,'需要原始单边文本输出')
         x,y,m=output(source,True)
         grid=x;x=[v+m[0] for v in grid];exp=obj['exp']
@@ -260,12 +260,13 @@ class Job:
                 for point in product(*axes):
                     q=dict(center);q.update(zip(block,point));score(q)
         ans=best()
+        check(ans['scale']>0,'没有可用的正强度缩放，请检查实验谱列和归一化')
         final={k:ans[k] for k in LIMITS}
         yy=local(final);s=preview_text(grid,yy)
         txt(wd/'conv.txt',conv_input(final));txt(wd/'preview_local.txt',s)
         # conv.txt is provided for optional, independently reproducible native verification.
         # No FDMNES subprocess is started anywhere in this search.
-        save(wd/'settings.json',dict(params=dict(final,auto=True),backend='local',native_calls=0,comparisonWindow=[lo,hi],scale=ans['scale'],experiment=exp.get('name')))
+        save(wd/'settings.json',dict(width_source=obj.get('width_source','manual'),params=dict(final,auto=True),backend='local',native_calls=0,comparisonWindow=[lo,hi],scale=ans['scale'],experiment=exp.get('name')))
         with (wd/'ranking.csv').open('w',newline='',encoding='utf-8-sig') as file:
             w=csv.DictWriter(file,fieldnames=list(ans));w.writeheader();w.writerows(sorted(rows,key=lambda r:r['nrmse']))
         z=yy
@@ -281,7 +282,8 @@ class Job:
             i=max(ids,key=zz.__getitem__)
             return xx[i] if i not in (ids[0],ids[-1]) and zz[i]>max(zz[i-1],zz[i+1]) else None
         xp=peak(u,v);tp=peak([a+ans['shift'] for a in x],z)
-        return dict(best=ans,initial=rows[0],params=final,window=[lo,hi],local=yy,initialLocal=local(p),input=conv_input(final),output=s,initialInput=conv_input(p),initialOutput=preview_text(grid,local(p)),count=len(rows),calls=0,backend='local',points=len(u),
+        return dict(best=ans,quick=obj.get('quick',False),width_source=obj.get('width_source','manual'),initial=rows[0],params=final,window=[lo,hi],local=yy,initialLocal=local(p),input=conv_input(final),output=s,initialInput=conv_input(p),initialOutput=preview_text(grid,local(p)),count=len(rows),calls=0,backend='local',points=len(u),
+                    near_boundary=[k for k,(a,b) in bounds.items() if 1e-7<=min(abs(ans[k]-a),abs(ans[k]-b))<.01*(b-a)],
                     boundary=[k for k,(a,b) in bounds.items() if min(abs(ans[k]-a),abs(ans[k]-b))<1e-7],
                     expPeak=xp,theoryPeak=tp,top=sorted(rows,key=lambda r:r['nrmse'])[:5])
 

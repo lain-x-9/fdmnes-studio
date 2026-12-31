@@ -6,9 +6,13 @@ from bisect import bisect_left, bisect_right
 from statistics import median
 
 from edges import EDGES
+from widths import EDGENAMES,identity,resolve
+from structures import check,render,DEFAULT_RADIUS
 from engine import Job, LIMITS, output, save
 from model import Spectrum, defaults, from_group, from_table
-from structures import check, render, DEFAULT_RADIUS
+
+# Search policy, not universal material constants. Never expand a bound on a hit.
+QUICK_BOUNDS={'shift':(-10.,10.),'gm':(2.,18.),'gs':(0.,3.)}
 
 
 def edge_position(x, y):
@@ -129,7 +133,7 @@ def read_experiments(item):
 
 def match_edge(symbol,e0):
     # Reject ambiguous or poorly calibrated scans instead of silently shifting data.
-    matches=sorted((abs(e0-e),name,e) for name,e in zip(('K','L1','L2','L3'),EDGES.get(symbol,[])))
+    matches=sorted((abs(e0-e),name,e) for name,e in zip(EDGENAMES,EDGES.get(symbol,[])))
     if not matches or matches[0][0]>min(20,max(7,e0*.004)):return None
     if len(matches)>1 and matches[1][0]-matches[0][0]<4:return None
     return matches[0][1]
@@ -146,30 +150,29 @@ def make_plan(model,site,targets):
     check(len(groups)==1,'同一元素有多个吸收边，请用手动设置或拆分工程。')
     edge,indices=next(iter(groups.items()))
     options=dict(site=site,edge=edge,method='Green',radius=DEFAULT_RADIUS,grid='-30 0.5 60 1 85')
-    project=any((a.meta or {}).get('verified') for a in targets)
-    if project:
-        from pd_profile import GRID
-        check(all(a.meta.get('verified') for a in targets),'请勿混合项目谱和通用谱')
-        check(symbol=='Pd' and edge=='K' and sum(s=='Pd' for s,_ in model['atoms'])==1,
-              '项目模式仅支持单 Pd 结构和 K 边')
-        options.update(radius=6.,r_self=6.,SCF=False,grid=GRID)
     render(model,options)
-    return dict(project=project,options=options,symbol=symbol,indices=indices,excluded=excluded)
+    return dict(options=options,symbol=symbol,indices=indices,excluded=excluded)
 
 
-def fit_request(a,raw,gh):
+def fit_request(a,raw,gh=None,width_source=None,window=None):
     grid,_,m=output(raw,True)
     e0=a.meta['e0'];edge=m[0]
     check(abs(edge-e0)<=20,'原谱边位与实验相差超过 20 eV，请核对校准')
-    check(gh is not None and .1<=gh<=20,'原生输出未给出可用的 Gamma_hole，请人工核对')
+    symbol,shell=identity(m)
+    check(symbol and shell and match_edge(symbol,e0)==shell,'原谱与实验吸收边不匹配或不明确，请核对后使用手动模式')
+    gh,origin=resolve(m,gh)
+    check(gh is not None,'缺少该元素和吸收边的核空穴宽度，请手动设置 Gamma_hole')
     p=defaults(raw,gh)
     check(p['cut']==m[6],'E_cut 超出搜索支持范围')
-    lo=max(a.x[0],e0-15,edge+grid[0]+10)
-    hi=min(a.x[-1],e0+50,edge+grid[-1]-10)
+    sl,sh=QUICK_BOUNDS['shift']
+    lo=max(a.x[0],e0-15,edge+grid[0]+sh)
+    hi=min(a.x[-1],e0+50,edge+grid[-1]+sl)
+    if window:lo,hi=max(lo,window[0]),min(hi,window[1])
     check(lo<=e0-4 and hi>=e0+8 and sum(lo<=e<=hi for e in a.x)>=12,
           '共同近边能区不足，建议检查校准和实验范围')
     return dict(raw=raw,exp=dict(name=a.name,x=a.x,y=a.y,meta=a.meta),params=p,
-                bounds=dict(shift=[-10.,10.],gm=[2.,18.],gs=[0.,3.]),rounds=3,window=[lo,hi])
+                bounds=dict(QUICK_BOUNDS),rounds=3,window=[lo,hi],quick=True,
+                element=symbol,edge=shell,width_source='table' if origin=='table' else (width_source or origin))
 
 
 def run_auto(job):
@@ -181,33 +184,25 @@ def run_auto(job):
     job.alive()
     result=job.compute()
     job.alive()
-    result.update(fits=[],excluded=list(obj['excluded']),width_source='spectrum_bav.txt')
-    if result.get('gh') is None and plan['symbol']=='Pd' and plan['options']['edge']=='K':
-        result.update(gh=6.24,width_source='Pd K preset')
-    if result.get('gh') is None:result['width_source']='unavailable'
+    _,_,meta=output(result['raw'],True)
+    check(identity(meta)==(plan['symbol'],plan['options']['edge']),'吸收原子或吸收边与原谱不一致')
+    gh,source=resolve(meta,result.get('gh'))
+    if result.get('width_source')=='table':source='table'
+    result.update(fits=[],excluded=list(obj['excluded']),gh=gh,width_source=source)
     for k,idx in enumerate(plan['indices']):
         job.alive()
         a=targets[idx]
         job.state.update(message=f"本地拟合 {k+1}/{len(plan['indices'])} · {a.name}",n=0,total=0)
         folder=wd/f'fit-{idx+1:03d}'
         try:
-            if plan.get('project'):
-                source=dict(structure_sha256=obj.get('structure_sha256'),sites=[plan['options']['site']],
-                            absorber_count=1,options=plan['options'])
-                req=dict(raw=result['raw'],exp=a,pd_source=source)
-            else:req=fit_request(a,result['raw'],result['gh'])
+            req=fit_request(a,result['raw'],gh,result['width_source'])
             folder.mkdir()
             child=Job(None,folder,'search',req)
             child.abort=job.abort
             solution=child.optimize()
             check(solution['best']['scale']>0,'未得到有效的正强度缩放')
-            pd=solution.get('pd',{})
-            solution['near_boundary']=[key for key,(low,high) in req.get('bounds',{}).items()
-                if key not in solution['boundary'] and min(solution['params'][key]-low,high-solution['params'][key])<.01*(high-low)]
             save(folder/'fit.json',solution)
             result['fits'].append(dict(index=idx,folder=folder.name,params=solution['params'],
-                status=pd.get('status','standard'),lowest=(pd.get('lowest') or {}).get('extended_pct'),
-                selected=(pd.get('selected') or {}).get('extended_pct'),
                 initial=solution['initial']['nrmse'],nrmse=solution['best']['nrmse'],R=solution['best']['R'],
                 window=solution['window'],boundary=solution['boundary'],near=solution['near_boundary'],count=solution['count']))
         except ValueError as e:result['excluded'].append(a.name+' · '+str(e))
@@ -215,13 +210,13 @@ def run_auto(job):
     with (wd/'summary.csv').open('w',newline='',encoding='utf-8-sig') as f:
         writer=csv.writer(f)
         writer.writerow(['Group','Folder','E0_eV','Energy_min_eV','Energy_max_eV',
-                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary','Status','Lowest_pct','Selected_pct'])
+                         'Initial_NRMSE_pct','NRMSE_pct','R_factor',*LIMITS,'Boundary','Near_boundary','Element','Edge','Gamma_hole_source'])
         for row in result['fits']:
             a=targets[row['index']]
             name=a.name
             if name.lstrip().startswith(('=','+','-','@')):name="'"+name
             writer.writerow([name,row['folder'],a.meta['e0'],*row['window'],row['initial'],row['nrmse'],
                              row['R'],*[row['params'][k] for k in LIMITS],' '.join(row['boundary']),' '.join(row['near']),
-                             row['status'],row['lowest'],row['selected']])
+                             plan['symbol'],plan['options']['edge'],result['width_source']])
     if result['excluded']:(wd/'skipped.txt').write_text('\n'.join(result['excluded']),encoding='utf-8')
     return result

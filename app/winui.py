@@ -12,7 +12,7 @@ DW=api(u,'DefWindowProcW',L,P,U,W,L)
 SM=api(u,'SendMessageW',L,P,U,W,L)
 api(u,'SetWindowTextW',I,P,S);api(u,'GetWindowTextLengthW',I,P);api(u,'GetWindowTextW',I,P,P,I)
 api(u,'MoveWindow',I,P,I,I,I,I,I);api(u,'EnableWindow',I,P,I)
-api(u,'ShowWindow',I,P,I);api(u,'DestroyWindow',I,P)
+api(u,'IsWindowVisible',I,P);api(u,'ShowWindow',I,P,I);api(u,'DestroyWindow',I,P)
 api(u,'GetClientRect',I,P,P);api(u,'InvalidateRect',I,P,P,I)
 api(u,'FillRect',I,P,P,P);api(u,'SetFocus',P,P);api(u,'SetForegroundWindow',I,P)
 api(u,'MessageBoxW',I,P,S,S,U);api(u,'PostQuitMessage',None,I)
@@ -82,6 +82,11 @@ class Control:
     def enable(self,on):
         if bool(on)!=self.enabled:
             self.enabled=bool(on);u.EnableWindow(self.h,int(on))
+    def visible(self,on):
+        if bool(u.IsWindowVisible(self.h))!=on:u.ShowWindow(self.h,5 if on else 0)
+    def limits(self,lo,hi):
+        step=self.span[1];n=round((hi-lo)/step)
+        self.span=(lo,step,n);SM(self.h,0x408,1,n)
     def place(self,x,y,width,height):
         u.MoveWindow(self.h,int(x),int(y),max(1,int(width)),max(1,int(height if self.kind!='combo' else max(240,height))),1)
 

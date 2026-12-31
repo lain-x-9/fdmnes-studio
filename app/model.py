@@ -3,24 +3,26 @@ from pathlib import Path
 from bisect import bisect_right
 import hashlib,base64,csv,io,math,re
 from engine import output,LIMITS
+from widths import WIDTH_LIMITS,resolve
 from structures import check,number
 from spectra import read_file,numeric
 from dataclasses import dataclass
 
 PARAMS=[
  ('shift','ΔE 能量平移',-20,20,.1,0),
- ('gh','Gamma_hole',.1,20,.01,6.24),
- ('gm','Gamma_max',0,40,.1,10),
+ ('gh','Gamma_hole',*WIDTH_LIMITS,.001,1.),
+ ('gm','末态展宽 Gamma_max',0,40,.1,10),
  ('ec','Ecent',1,90,.1,30),
  ('el','Elarg',.1,100,.1,30),
  ('cut','E_cut',-40,40,.01,0),
- ('gs','Gaussian FWHM',0,8,.05,0)]
+ ('gs','高斯展宽 FWHM',0,8,.05,0)]
 def defaults(raw=None,gh=None):
     p={k:v for k,_,_,_,_,v in PARAMS}
     if raw:
         x,y,m=output(raw,True)
         p['cut']=min(40,max(-40,m[6]))
-        p['gh']=gh if gh is not None and .1<=gh<=20 else (6.24 if m[1]==46 else 1.)
+        width,_=resolve(m,gh)
+        if width is not None:p['gh']=width
     return p
 
 @dataclass
@@ -131,10 +133,13 @@ def compare(exp,sim,ys,p,window=None,scale=True,project_span=None):
     s=max(0,sum(j*k for j,k in zip(b,c))/max(sum(k*k for k in c),1e-300)) if scale else 1.
     offset=0.
     if project_span and scale:
-        from pd_profile import positive_affine
-        fit=positive_affine(b,c)
-        if not fit:return None
-        s,offset=fit
+        # Preserve the intensity convention only when reopening older saved curves.
+        av=sum(b)/len(b);mid=sum(c)/len(c)
+        den=sum((z-mid)**2 for z in c)
+        if den<=1e-30:return None
+        s=sum((t-av)*(z-mid) for t,z in zip(b,c))/den
+        if not 0<s<math.inf:return None
+        offset=av-s*mid
     f=[s*k+offset for k in c];r=[k-j for j,k in zip(b,f)]
     ss=sum(q*q for q in r);den=sum(q*q for q in b);span=project_span or max(b)-min(b)
     return dict(x=a,exp=b,theory=f,residual=r,scale=s,offset=offset,nrmse=100*math.sqrt(ss/len(a))/span if span>1e-12 else None,R=ss/den if den>0 else None,window=(lo,hi),plot=(x,[s*k+offset for k in ys]))

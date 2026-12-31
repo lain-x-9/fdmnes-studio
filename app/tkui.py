@@ -20,6 +20,9 @@ class Control:
     def enable(self,on):
         try:self.w.state(['!disabled' if on else 'disabled'])
         except AttributeError:self.w.configure(state='normal' if on else 'disabled')
+    def visible(self,on):
+        if not on:self.w.place_forget()
+    def limits(self,lo,hi):self.w.configure(from_=lo,to=hi)
     def place(self,x,y,w,h):self.w.place(x=int(x),y=int(y),width=max(1,int(w)),height=max(1,int(h)))
 
 class Draw:

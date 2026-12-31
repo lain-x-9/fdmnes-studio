@@ -26,9 +26,12 @@ def smoke():
             grid=list(range(-100,151))
             values=[1/(1+math.exp(-x/3)) for x in grid]
             path.write_text('Energy_eV,norm\n'+''.join(f'{24350+x},{y}\n' for x,y in zip(grid,values)),encoding='utf8')
-            app.xas_dialog()
-            assert len(dialogs)==1
-            dialogs[-1].close()
+            from winui import u
+            assert u.IsWindowVisible(app.pfields['gs'][1].h)
+            assert not u.IsWindowVisible(app.pfields['gh'][1].h)
+            app.automatic.set(0);app.mode_changed()
+            assert u.IsWindowVisible(app.pfields['gh'][1].h)
+            app.automatic.set(1);app.mode_changed()
             app.drop(path)
             assert len(app.targets)==1 and abs(app.exp.meta['e0']-24350)<2
             app.read_structure(root/'Test-Pd.vasp')
@@ -43,6 +46,8 @@ def smoke():
             dialog.close()
             raw='24350 46 1 1 0 0 0 1 1 = E_edge\nEnergy <xanes>\n'+''.join(f'{x} {y}\n' for x,y in zip(grid,values))
             assert len(Kernel(raw).curve(defaults(raw)))==len(grid)
+            assert defaults(raw)['gh']==6.24
+            assert defaults(raw.replace('24350 46 1 1','3173 46 2 3'))['gh']==2.25
             print('Packaged Win32 UI, automatic import, site dialog and native convolution DLL passed.')
     finally:
         app.w.close()

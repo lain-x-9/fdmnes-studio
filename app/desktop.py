@@ -1,4 +1,4 @@
-"""FDMNES Studio 0.6.0 desktop controller (Windows Win32 / Linux Tk)."""
+"""FDMNES Studio 0.7.0 desktop controller (Windows Win32 / Linux Tk)."""
 import os,sys,time,threading,traceback,json,math,zipfile,shutil,subprocess,secrets
 from pathlib import Path
 ROOT=Path(__file__).resolve().parent
@@ -8,8 +8,8 @@ from spectra import decode
 from structures import structure,render,neighborhood,DEFAULT_RADIUS
 from engine import Job,Stopped,save,conv_input
 from quickconv import Kernel
-from pd_profile import read_profile,matched_targets,digest,joint
-from automatic import read_experiments,make_plan,match_edge,prepare
+from widths import identity,resolve,tabulated
+from automatic import read_experiments,make_plan,match_edge,prepare,fit_request,QUICK_BOUNDS
 if os.name=='nt':from winui import Window
 else:from tkui import Window
 
@@ -42,7 +42,7 @@ class App:
         self.w=w or Window('FDMNES Studio',1110,680)
         self.w.onclose=self.close;self.w.ondrop=self.drop
         self.exe=None;self.exp=None;self.sim=None;self.raw_source=None;self.struct=None;self.struct_text=None;self.struct_path=None
-        self.profile=None;self.project_span=None;self.struct_sha=None
+        self.project_span=None;self.reported_width=None;self.width_source=None;self.simple_initial=None
         self.params=defaults();self.initial=dict(self.params);self.setting=False;self.dirty=False;self.invalid=False
         self.kernel=None;self.job=None;self.thread=None;self.done=None;self.manual_sig=None;self.native=None;self.cache={};self.fit=None;self.best=None;self.fit_window=None;self.last_folder=None;self.pending_at=0;self.failure=None
         self.note='';self.result_note='';self.config={}
@@ -51,8 +51,8 @@ class App:
         self.targets=[];self.skipped=[];self.batch=None;self.batch_dir=None;self.labels=[]
         self.awaiting_exp=False
         self.controls=[];w=self.w
-        self.automatic=w.check('自动拟合',True,self.mode_changed)
-        self.b_xas=w.button('Pd K 项目…',self.xas_dialog)
+        self.automatic=w.check('自动拟合（取消后手动设置）',True,self.mode_changed)
+        self.width_label=w.label('')
         self.b_structure=w.button('导入结构',self.open_structure)
         self.b_calculate=w.button('吸收原子',self.choose_site)
         self.b_engine=w.button('FDMNES…',self.engine_dialog)
@@ -80,7 +80,21 @@ class App:
         self.b_best=w.button('采用最优',self.apply_best)
         self.score=w.label('NRMSE —    R-factor —')
         self.status=w.label('');self.substatus=w.label('')
-        self.w.onresize=self.layout;self.layout();self.refresh();w.after(70,self.tick)
+        self.w.onresize=self.layout;self.configure_controls();self.refresh();w.after(70,self.tick)
+    def configure_controls(self):
+        simple=bool(self.automatic.get())
+        self.setting=True
+        try:
+            for key,label,lo,hi,step,_ in PARAMS:
+                name,edit,bar=self.pfields[key]
+                if key in QUICK_BOUNDS:
+                    if simple:lo,hi=QUICK_BOUNDS[key]
+                    bar.limits(lo,hi)
+                    bar.set(self.params[key])
+                    name.set((dict(shift='能量平移',gm='末态展宽',gs='高斯 FWHM')[key]+f'  {lo:g}～{hi:g} eV') if simple else label+' (eV)')
+        finally:self.setting=False
+        self.layout()
+
     def layout(self):
         w,h=self.w.size()
         if w<400 or h<400:w,h=1110,680
@@ -88,18 +102,25 @@ class App:
         def pos(c,x,y,a,b=30):c.place(x,y,a,b)
         for i,c in enumerate([self.b_structure,self.b_calculate,self.b_engine]):
             pos(c,12+i*112,12,104)
-        pos(self.structname,354,12,max(20,rx-368));pos(self.automatic,rx,12,134);pos(self.b_xas,rx+138,12,pw-138)
+        pos(self.structname,354,12,max(20,rx-368));pos(self.automatic,rx,12,pw)
         pos(self.b_exp,12,52,100);pos(self.expname,120,52,cw-106)
         pos(self.b_sim,12,88,100);pos(self.simname,120,88,cw-106)
         self.chart_box=(12,128,cw,max(245,h-245))
         pos(self.b_window,12,h-108,94);pos(self.b_export,112,h-108,86);pos(self.b_bundle,204,h-108,86);pos(self.b_verify,296,h-108,108);pos(self.b_folder,410,h-108,86);pos(self.b_stop,502,h-108,64)
         pos(self.score,12,h-72,cw,25)
         pos(self.plabel,rx,52,pw,31)
-        spacing=min(61,max(49,(h-234)//7));y=91
+        simple=bool(self.automatic.get())
+        self.width_label.visible(simple)
+        if simple:pos(self.width_label,rx,84,pw,26)
+        spacing=min(91,max(73,(h-330)//3)) if simple else min(61,max(49,(h-234)//7))
+        y=128 if simple else 91
         for key,_,_,_,_,_ in PARAMS:
             name,edit,bar=self.pfields[key]
+            show=not simple or key in QUICK_BOUNDS
+            for control in (name,edit,bar):control.visible(show)
+            if not show:continue
             pos(name,rx,y,pw-87,24);pos(edit,rx+pw-82,y,80,25)
-            pos(bar,rx,y+25,pw,spacing-28);y+=spacing
+            pos(bar,rx,y+25,pw,min(34,spacing-28));y+=spacing
         pos(self.auto,rx,y+4,pw,29)
         pos(self.b_reset,rx,y+36,72);pos(self.b_search,rx+78,y+36,pw-78)
         pos(self.b_best,rx,y+71,pw)
@@ -126,7 +147,7 @@ class App:
         self.w.plot(*self.chart_box,lambda d,w,h:plot(d,w,h,traces,view))
         if hasattr(self,'score'):
             f=self.fit
-            self.score.set(('项目 · ' if self.project_span else '')+(('NRMSE %.3f%%    R-factor %.6g    × %.5g    %d 点'%(f['nrmse'],f['R'],f['scale'],len(f['x']))) if f and f['nrmse'] is not None and f['R'] is not None else 'NRMSE —    R-factor —'))
+            self.score.set(('原方案 · ' if self.project_span else '')+(('NRMSE %.3f%%    R-factor %.6g    × %.5g    %d 点'%(f['nrmse'],f['R'],f['scale'],len(f['x']))) if f and f['nrmse'] is not None and f['R'] is not None else 'NRMSE —    R-factor —'))
     def unfitted_group(self):
         if self.batch is None or not self.targets:return False
         return not any(self.targets[row['index']] is self.exp for row in self.batch['fits'])
@@ -139,9 +160,17 @@ class App:
     def sig(self):return tuple(self.params[k] for k in LIMITS if k!='shift')
     def refresh(self):
         running=self.job is not None;raw=bool(self.sim and self.sim.raw)
-        self.b_search.set('双窗搜索' if self.project_search() else '搜索卷积')
-        self.b_xas.enable(not running)
-        self.b_xas.set('Pd K · 已启用' if self.profile else 'Pd K 项目…')
+        simple=bool(self.automatic.get())
+        self.b_search.set('快速拟合' if simple else '搜索卷积')
+        self.plabel.set('快速拟合' if simple else '卷积参数')
+        if simple:
+            if raw:
+                symbol,edge=identity(self.kernel.meta)
+                source={'table':'查表','spectrum_bav.txt':'原生','unavailable':'请手动核对'}.get(self.width_source,'方案')
+                if self.simple_initial and self.params['gh']!=self.simple_initial['gh']:source='手动'
+                self.plabel.set(f"{symbol or '未知'} {edge or ''} 边")
+                self.width_label.set(f"核空穴宽度  {self.params['gh']:g} eV  ·  {source}")
+            else:self.width_label.set('已卷积谱仅支持能量平移' if self.sim else '按元素与吸收边设置核空穴宽度')
         self.automatic.enable(not running)
         self.expname.enable(not running and bool(self.targets))
         self.b_calculate.set('吸收原子' if self.automatic.get() else '计算设置')
@@ -153,11 +182,10 @@ class App:
             on=not running and self.sim is not None and not self.unfitted_group() and (raw or k=='shift')
             e.enable(on);s.enable(on)
         self.auto.enable(not running)
-        self.b_best.set('恢复搜索前' if self.best and all(abs(self.params[k]-self.best['params'][k])<1e-9 for k in LIMITS) and bool(self.auto.get()) else '采用最优')
-        if self.best and self.best.get('pd'):
-            active=all(self.params[k]==self.best['params'][k] for k in LIMITS) and self.auto.get()
-            self.b_best.set(('恢复项目基线' if self.best['pd']['baseline'] else '无有效基线') if active else ('采用合格解' if self.best['pd']['selected'] else '预览最低解（仅诊断）'))
-            if active and not self.best['pd']['baseline']:self.b_best.enable(False)
+        applied=self.best and self.auto.get() and all(abs(self.params[k]-self.best['params'][k])<1e-9 for k in LIMITS)
+        self.b_best.set('恢复搜索前' if applied else '采用最优')
+        if applied and all(abs(self.best['initial'][k]-self.best['params'][k])<1e-9 for k in LIMITS):
+            self.b_best.set('当前已是最低误差');self.b_best.enable(False)
         self.redraw()
         self.b_export.enable(self.fit is not None and not running and not self.invalid)
         self.b_bundle.enable(raw and self.curve() is not None and not running and not self.invalid)
@@ -176,7 +204,7 @@ class App:
         if not running and not self.exp and not self.sim and self.automatic.get() and not self.failure:
             line='导入实验谱和结构，然后选择吸收原子。' if not self.struct else '结构已就绪，请导入实验谱。'
         self.status.set(line)
-        self.substatus.set(('FDMNES: '+self.exe.name if self.exe else 'FDMNES: 未选择（仅结构计算 / 原生复核需要）')+'    '+self.result_note)
+        self.substatus.set(self.result_note or ('FDMNES · '+self.exe.name if self.exe else '结构计算或原生复核时再选择 FDMNES 程序。'))
     def set_params(self,params):
         self.setting=True
         try:
@@ -188,7 +216,13 @@ class App:
     def edited(self,key):
         if self.setting:return
         try:
-            p={k:float(e.get()) for k,(n,e,b) in self.pfields.items()}
+            p=dict(self.params);p[key]=float(self.pfields[key][1].get())
+            # Also allow recovery when multiple entries have been partially edited.
+            for k,(_,e,_) in self.pfields.items():
+                if k!=key and (not self.automatic.get() or k in QUICK_BOUNDS) and e.get()!=format(p[k],'.8g'):
+                    p[k]=float(e.get())
+            if self.automatic.get():
+                check(all(lo<=p[k]<=hi for k,(lo,hi) in QUICK_BOUNDS.items()),'超出快速拟合范围')
             check(all(math.isfinite(p[k]) and lo<=p[k]<=hi for k,(lo,hi) in LIMITS.items()),'参数超出范围')
             self.params=p;self.invalid=False
             self.setting=True
@@ -203,11 +237,13 @@ class App:
         finally:self.setting=False
         self.edited(key)
     def mark_dirty(self):
-        if self.project_span:self.result_note=''
+        if self.project_span or self.best:self.result_note=''
         self.note='';self.failure=None;self.pending_at=time.monotonic()+.05;self.dirty=True
         if self.sig() in self.cache:self.manual_sig=self.sig();self.native=self.cache[self.sig()];self.dirty=False
         self.refresh()
-    def reset(self):self.project_span=None;self.best=None;self.fit_window=None;self.result_note='';self.set_params(self.initial)
+    def reset(self):
+        self.project_span=None;self.best=None;self.fit_window=None;self.result_note=''
+        self.set_params(self.simple_initial if self.automatic.get() and self.simple_initial else self.initial)
     def engine_dialog(self):
         p=self.w.file('选择串行 FDMNES 程序',[('FDMNES Windows','*.exe'),('所有文件','*.*')] if os.name=='nt' else [('所有文件','*')])
         if not p:return
@@ -225,9 +261,9 @@ class App:
         if self.job:return
         try:
             path=Path(p);check(path.stat().st_size<=2500000,'结构文件过大')
-            data=path.read_bytes();text=decode(data);model=structure(text);self.struct_sha=digest(data)
+            text=decode(path.read_bytes());model=structure(text)
             self.struct_path=path;self.struct_text=text;self.struct=model;self.config={}
-            if self.batch is not None or self.project_span:
+            if self.batch is not None or self.project_span or self.best:
                 self.project_span=None
                 self.sim=None;self.batch=None;self.batch_dir=None;self.kernel=None;self.native=None
                 self.best=None;self.fit_window=None;self.cache={};self.result_note='';self.failure=None
@@ -235,95 +271,17 @@ class App:
             self.note='已读取结构，请选择吸收原子。';self.refresh()
             if not self.awaiting_exp:self.choose_site()
         except (OSError,ValueError) as e:self.w.message(str(e),True)
-    def change_profile(self,profile):
-        self.profile=profile;self.automatic.set(1)
-        self.targets=[];self.labels=[];self.exp=None;self.best=None;self.fit_window=None
-        self.expname.choices(['请导入实验谱'])
-        if self.batch or self.project_span:
-            self.sim=None;self.native=None;self.kernel=None;self.dirty=False
-        self.project_span=None;self.batch=None;self.batch_dir=None
-        self.failure=None;self.result_note='';self.note='请重新导入实验谱。'
-        self.refresh()
-
-    def project_columns(self,targets):
-        d=Window('选择项目样品',420,162,self.w)
-        choices=[f"第 {a.meta['column']} 列 · {a.meta['sample']}"+('（参考）' if a.meta['reference'] else '') for a in targets]
-        choices.append('全部样品（不含参考）')
-        d.label('保留原能量和归一化强度').place(16,10,385,28)
-        box=d.combo(choices);box.place(16,45,385,30)
-        box.set(next(v for v,a in zip(choices,targets) if not a.meta['reference']))
-        def accept():
-            i=choices.index(box.get());d.close()
-            self.set_targets([targets[i]] if i<len(targets) else [a for a in targets if not a.meta['reference']],[])
-        d.button('导入',accept).place(16,96,385,40)
-
-    def xas_dialog(self):
-        if self.job:return
-        d=Window('Pd K 项目',510,306,self.w)
-        d.label('当前项目 · '+self.profile['profile'] if self.profile else '载入外部配置后，再导入实验原表或已核验的两列谱。').place(16,10,480,28)
-        def configure():
-            p=d.file('选择项目配置包',[('XAS 配置','*.zip')])
-            if not p:return
-            try:profile=read_profile(p)
-            except Exception as e:d.message('无法读取项目配置。'+str(e),True);return
-            d.close();self.change_profile(profile)
-        def disable():
-            d.close();self.change_profile(None)
-        def search():
-            d.close()
-            self.dual_search()
-        def review():
-            def select(title):
-                p=d.file(title,[('JSON','*.json')])
-                if not p:return None
-                p=Path(p);check(p.stat().st_size<=4000000,'结果文件过大')
-                return json.loads(p.read_text(encoding='utf-8-sig'))
-            try:
-                x=select('选择近边 xanes.json')
-                if x is None:return
-                e=select('选择外部 exafs.json')
-                if e is None:return
-                r=joint(x,e,self.profile)
-                folder=make_folder('review');save(folder/'joint.json',r)
-                self.last_folder=folder;self.refresh()
-                pct=lambda v:'未检验' if v is None else f'{v:.4f}%'
-                flag=lambda b:{True:'通过',False:'未过',None:'未判定'}[b]
-                shells='、'.join(k+' '+pct(v) for k,v in r['shell_R_pct'].items())
-                choices=[]
-                for key,title in [('lowest','最低'),('selected','合格')]:
-                    row=x.get(key)
-                    if row and row.get('extended_pct') is not None:
-                        choices.append(f"{title} {pct(row['extended_pct'])} · 峰差 {row.get('peak_diff_eV')} eV")
-                d.message(f"{r['sample']} · 联合初筛 {flag(r['joint_screen'])}\n"
-                          f"近边长窗 {pct(r.get('extended_pct'))} · {flag(r['xanes_pass'])}\n"
-                          f"有效壳层 R   {shells or '未检验'}\n"
-                          f"完整结构 R   {pct(r['structure_R_pct'])} · {flag(r['structure_pass'])}\n\n"
-                          +'\n'.join(choices)+'\n'+r['decision']+'\n'+'\n'.join(r['review'])+'\n结果目录已保存 joint.json')
-            except Exception as err:d.message('未合并结果。'+str(err),True)
-        def details():
-            info=self.best['pd'];row=self.best['best']
-            fmt=lambda n:'—' if n is None else f'{n:.4f}%'
-            err=lambda k:fmt((info[k] or {}).get('nrmse'))
-            d.message(f"本地搜索记录 · {info['evaluated']} 个长窗候选\n"
-                      f"基线 {err('baseline')} · 最低 {err('lowest')} · 合格 {err('selected')}\n"
-                      f"短窗独立重拟 {fmt(info['short_refit_pct'])} · 固定长窗解 {fmt(info['short_fixed_pct'])}\n"
-                      f"通用窗口固定参数 {fmt(info['studio_fixed_pct'])}\n"
-                      f"肩部 {fmt(row['shoulder_pct'])} · 峰后 {fmt(row['post_pct'])}\n"
-                      f"主峰差 {row['peak_diff_eV']} eV · 高差 {row['delta_mu']:.5g}\n"
-                      f"ΔE {row['shift']:.4f} eV · 额外 σ {row['extra_sigma_eV']:.4f} eV\n"
-                      f"比例 {row['scale']:.5g} · 偏置 {row['offset']:.5g}\n"
-                      +'、'.join(row['reasons'])+('  参数触界 '+', '.join(row['boundary']) if row['boundary'] else ''))
-        d.button('载入配置 ZIP',configure).place(16,50,232,38)
-        b=d.button('退出项目',disable);b.place(258,50,232,38);b.enable(bool(self.profile))
-        b=d.button('已有原谱 · 双窗搜索',search);b.place(16,102,232,38)
-        b.enable(bool(self.profile and self.exp and (self.exp.meta or {}).get('verified') and self.sim and self.sim.raw and not self.batch))
-        b=d.button('查看搜索记录',details);b.place(258,102,232,38);b.enable(bool(self.best and self.best.get('pd')))
-        b=d.button('联合判读 · 选择 XANES 和 EXAFS 结果',review);b.place(16,154,474,40);b.enable(bool(self.profile))
-        d.label('独立导入的原谱仅用于近边。联合判读要求结构与位点可核验。').place(16,210,480,27)
-        d.label('切换配置会清空当前实验选择，已保存的结果保留。').place(16,243,480,27)
-
     def mode_changed(self):
         self.awaiting_exp=False
+        self.configure_controls()
+        if self.automatic.get() and self.sim and self.sim.raw:
+            # Keep the fit on a round trip through manual mode if still in bounds.
+            if self.invalid or self.project_span or any(self.params[k]!=self.simple_initial[k]
+                    for k in LIMITS if k not in QUICK_BOUNDS) or any(
+                    not lo<=self.params[k]<=hi for k,(lo,hi) in QUICK_BOUNDS.items()):
+                self.reset()
+            elif self.best and not self.best.get('quick'):self.best=None
+        elif self.invalid:self.set_params(self.params)
         self.note='自动识别实验谱、计算结构并搜索卷积。' if self.automatic.get() else '手动选择数据列和计算参数。'
         self.refresh()
 
@@ -353,7 +311,9 @@ class App:
                 plan=make_plan(m,selected(),self.targets)
                 opt=plan['options'];n=len(plan['indices'])
                 info.set(f"{plan['symbol']} {opt['edge']} 边  ·  Green  ·  {opt['radius']:g} Å  ·  −30 至 {opt['grid'].split()[-1]} eV")
-                details.set(f"计算 1 次，独立拟合 {n}/{len(self.targets)} 组实验谱。")
+                width=tabulated(plan['symbol'],opt['edge'])
+                detail=f"核空穴宽度参考值 {width:g} eV" if width else '核空穴宽度取原生日志'
+                details.set(f"{detail}  ·  计算 1 次，拟合 {n} 组谱")
                 go.enable(True)
             except ValueError as e:
                 info.set(str(e));details.set('可选择其他位点，或进入手动设置。');go.enable(False)
@@ -362,7 +322,7 @@ class App:
             self.config=plan['options'];d.close()
             if self.need_engine():
                 self.start('auto',dict(structure=self.struct_text,options=self.config,plan=plan,
-                    structure_sha256=self.struct_sha,targets=self.targets,excluded=self.skipped+plan['excluded'],name=self.struct_path.name))
+                    targets=self.targets,excluded=self.skipped+plan['excluded'],name=self.struct_path.name))
         def advanced():
             self.config['site']=selected()
             edge=match_edge(m['atoms'][selected()-1][0],self.exp.meta['e0'])
@@ -371,15 +331,14 @@ class App:
         site=d.combo(names,update);site.place(18,42,504,33)
         if 'site' in self.config:site.set(names[indices.index(self.config['site']-1)])
         info.place(18,86,505,34);details.place(18,125,505,32)
-        d.label('双窗独立搜索 ΔE 和额外高斯 σ，长窗按主峰和高差筛选。' if self.exp.meta.get('verified') else '本地搜索 ΔE、Gamma_max、Gaussian，自动应用每组最低误差参数。').place(18,159,505,28)
+        d.label('只搜索能量平移、末态展宽和高斯展宽。完成后可对比初始谱。').place(18,159,505,28)
         d.button('手动设置',advanced).place(18,207,133,42)
         go=d.button('开始自动拟合',submit);go.place(162,207,360,42)
         update()
 
     def set_targets(self,targets,skipped):
-        if self.batch is not None or self.project_span:
-            self.project_span=None;self.fit_window=None;self.best=None;self.note='';self.result_note=''
-            self.set_params(self.initial)
+        if self.batch is not None or self.project_span or self.best:
+            self.note='';self.reset()
         self.targets=targets;self.skipped=skipped
         self.batch=None;self.batch_dir=None
         self.labels=[]
@@ -397,7 +356,7 @@ class App:
     def switch_target(self):
         if self.job or not self.targets or self.expname.get() not in self.labels:return
         index=self.labels.index(self.expname.get())
-        if self.project_span:self.fit_window=None
+        if self.project_span or self.best:self.fit_window=None
         self.project_span=None
         self.exp=self.targets[index];self.best=None;self.failure=None
         meta=self.exp.meta or {}
@@ -421,32 +380,31 @@ class App:
         self.refresh()
 
     def install_search(self,best,adopt=False):
-        pd=best.get('pd');self.project_span=pd['span'] if pd else None
+        self.project_span=None
         self.best=best;self.fit_window=tuple(best['window'])
         for name,y,inp,out in [('params','local','input','output'),('initial','initialLocal','initialInput','initialOutput')]:
             key=tuple(best[name][k] for k in LIMITS if k!='shift')
             self.cache[key]=dict(y=best[y],input=best[inp],output=best[out],backend='local',native_calls=0)
-        if pd:
-            self.auto.set(1);self.set_params(best['params'])
-            row=best['best']
-            title={'passed':'已选合格解','no_pass':'无合格解，仅预览最低解','diagnostic':'参考谱，仅供诊断'}[pd['status']]
-            self.note=f"{title} · 长窗最低 {pd['lowest']['nrmse']:.3f}% · 当前 {row['nrmse']:.3f}% · 短窗独立拟合 {pd['short_refit_pct']:.3f}%"
-            self.result_note=' · '.join(row['reasons']+(['参数触界 '+', '.join(row['boundary'])] if row['boundary'] else [])
-                              +(['展宽余量偏小'] if pd['margin_warning'] else [])+['详见 Pd K 项目'])
-            return
         if adopt:
             self.auto.set(1);self.set_params(best['params'])
         elif self.sig() in self.cache:
             self.native=self.cache[self.sig()];self.manual_sig=self.sig();self.dirty=False
         self.note='搜索 %d 组 · NRMSE %.3f%% → %.3f%%。'%(best['count'],best['initial']['nrmse'],best['best']['nrmse'])
         if adopt:
-            self.note=f"已拟合 {len(self.batch['fits'])}/{len(self.targets)} 组谱 · "+self.note+'已应用。'
+            if self.batch and len(self.targets)>1:self.note=f"已拟合 {len(self.batch['fits'])}/{len(self.targets)} 组谱 · "+self.note
+            self.note+='已应用。'
         else:self.note+='可采用最优。'
-        self.result_note='触及搜索边界：'+', '.join(label for k,label,*_ in PARAMS if k in best['boundary']) if best['boundary'] else ''
-        if adopt and best.get('near_boundary'):
-            self.result_note+='  接近边界：'+', '.join(label for k,label,*_ in PARAMS if k in best['near_boundary'])
-        if adopt and self.batch.get('width_source')=='Pd K preset':self.result_note+='  Gamma_hole 使用 Pd K 预设 6.24 eV'
-        if adopt and self.batch['excluded']:self.result_note+=f" · 跳过 {len(self.batch['excluded'])} 条，见 skipped.txt"
+        self.result_note=self.boundary_note(best)
+        if adopt and self.batch and self.batch['excluded']:self.result_note+=f" · 跳过 {len(self.batch['excluded'])} 条，见 skipped.txt"
+
+    @staticmethod
+    def boundary_note(best):
+        keys=set(best['boundary']+best.get('near_boundary',[]))
+        if best.get('quick') and best['params']['gs']==0:keys.discard('gs')
+        if not keys:return ''
+        labels='、'.join(label for k,label,*_ in PARAMS if k in keys)
+        advice='请核对能量校准与吸收边' if 'shift' in keys else '请核对实验分辨率与结构'
+        return f'{labels} 接近或触及边界，{advice}。'
 
     def drop(self,p):
         if self.job:return
@@ -473,8 +431,11 @@ class App:
         sites=[f'{i+1} · {s}' for i,(s,r) in enumerate(m['atoms'])]
         site=d.combo(sites);edge=d.combo(['K','L1','L2','L3']);method=d.combo(['Green','FDM'])
         radius=d.entry(self.config.get('radius',DEFAULT_RADIUS));grid=d.entry(self.config.get('grid','-20 0.5 60'))
-        first=next((v for v in sites if v.endswith(' · Pd')),sites[0]);site.set(sites[self.config['site']-1] if 'site' in self.config else first)
-        edge.set(self.config.get('edge','K'));method.set(self.config.get('method','Green'))
+        e0=(self.exp.meta or {}).get('e0') if self.exp else None
+        first=next((i for i,(sym,_) in enumerate(m['atoms']) if e0 and match_edge(sym,e0)),0)
+        i=self.config.get('site',first+1)-1;site.set(sites[i])
+        predicted=match_edge(m['atoms'][i][0],e0) if e0 else None
+        edge.set(self.config.get('edge',predicted or 'K'));method.set(self.config.get('method','Green'))
         fields(d,[('吸收位点',site),('吸收边',edge),('计算方法',method),('Radius (Å)',radius),('Range (eV)',grid)],width=530)
         tags={k:d.check(k,self.config.get(k,False)) for k in ('SCF','Relativism','Quadrupole','Hedin')}
         for i,c in enumerate(tags.values()):c.place(16+(i%2)*252,222+(i//2)*36,246,31)
@@ -511,12 +472,6 @@ class App:
         try:
             item=load(p,slot)
             if slot=='exp' and self.automatic.get():
-                if self.profile:
-                    check('rows' in item,'项目模式需规范实验表。其他数据请先退出项目模式')
-                    targets=matched_targets(item,p,self.profile)
-                    if len(targets)==1:self.set_targets(targets,[])
-                    else:self.project_columns(targets)
-                    return
                 try:targets,skipped=read_experiments(item)
                 except ValueError as e:
                     item['reason']=str(e)
@@ -569,7 +524,7 @@ class App:
             except Exception as e:d.message(str(e),True)
         d.button('从原谱读取 E_edge',read_edge).place(16,219,240,34)
         d.button('应用',apply).place(16,279,528,43)
-    def accept_spectrum(self,slot,a,params=None,gh=None,window=None,native=None):
+    def accept_spectrum(self,slot,a,params=None,gh=None,window=None,native=None,width_source=None):
         kernel=Kernel(a.raw) if slot=='sim' and a.raw else None
         self.note='';self.failure=None;self.best=None;self.result_note=''
         if slot=='exp':
@@ -579,13 +534,22 @@ class App:
         if params and params.get('projectSpan'):
             if self.exp and points_digest(self.exp)==params.get('pointsDigest'):
                 self.project_span=params['projectSpan']
-                self.result_note='已恢复项目评分 · 正比例与偏置'
+                self.result_note='已恢复原方案评分 · 正比例与偏置'
             else:self.result_note='未匹配保存时的实验点，暂用通用评分。请先导入原实验谱再打开方案。'
         self.sim=a;self.cache={};self.native=None;self.manual_sig=None;self.kernel=kernel
         self.initial=defaults(a.raw,gh)
+        self.simple_initial=dict(self.initial)
         if params:
             self.initial.update({k:params[k] for k in LIMITS});self.auto.set(int(params.get('auto',True)))
-        if a.raw and gh is None and params is None:self.result_note='Gamma_hole 初值请按吸收边核对'
+        self.reported_width=gh;self.width_source=width_source
+        if a.raw:
+            width,origin=resolve(kernel.meta,gh)
+            self.width_source=width_source or origin
+            if params:
+                self.automatic.set(0);self.configure_controls()
+            elif width is None:
+                self.automatic.set(0);self.configure_controls()
+                self.result_note='无法确定核空穴宽度，请手动核对 Gamma_hole。'
         if native:self.cache[tuple(self.initial[k] for k in LIMITS if k!='shift')]=native
         self.set_params(self.initial)
         if native:self.note='已恢复保存的原生卷积结果。';self.refresh()
@@ -601,19 +565,17 @@ class App:
                 self.best=None;self.project_span=None;self.note='';self.result_note='';self.fit_window=(lo,hi);d.close();self.refresh()
             except Exception as e:d.message(str(e),True)
         d.button('自动能区',clear).place(16,113,200,40);d.button('应用',apply).place(231,113,200,40)
-    def project_search(self):
-        return bool(self.automatic.get() and self.profile and self.exp and (self.exp.meta or {}).get('verified'))
-
-    def dual_search(self):
-        source=dict(structure_sha256=None,sites=[],absorber_count=None)
-        # Only an automatic job for this raw spectrum can establish provenance.
-        if self.batch and self.batch.get('raw')==self.sim.raw and self.best and self.best.get('pd'):
-            source={k:self.best['pd'].get(k) for k in ('structure_sha256','sites','absorber_count','options')}
-        self.start('search',dict(raw=self.sim.raw,exp=self.exp,pd_source=source))
-
     def search_dialog(self):
         if not self.exp or not self.sim or not self.sim.raw:return
-        if self.project_search():self.dual_search();return
+        if self.automatic.get():
+            try:
+                a=self.exp
+                if not (a.meta or {}).get('e0'):a=prepare(a,True)
+                req=fit_request(a,self.sim.raw,self.reported_width,self.width_source,self.fit_window)
+                for key in QUICK_BOUNDS:req['params'][key]=self.params[key]
+                self.start('search',req)
+            except ValueError as error:self.w.message(str(error),True)
+            return
         d=Window('搜索卷积参数',550,540,self.w)
         bounds={}
         d.label('选中参数').place(16,12,180,30);d.label('最小值').place(218,12,125,30);d.label('最大值').place(383,12,125,30)
@@ -651,8 +613,6 @@ class App:
                     self.batch=None;self.batch_dir=None
                     self.project_span=None;self.fit_window=None
                     self.sim=None;self.kernel=None;self.native=None;self.cache={};self.dirty=False
-                elif 'pd_source' in payload:
-                    self.project_span=None;self.fit_window=None;self.set_params(self.initial)
             self.last_folder=folder
             signature=self.sig()
             def task():
@@ -684,7 +644,7 @@ class App:
                             self.note='复核完成：本地 NRMSE %.3f%%，原生 %.3f%%。'%(previous['nrmse'],self.fit['nrmse'])
                     elif j.kind in ('run','auto'):
                         r=j.result;x,y,m=output(r['raw'],True)
-                        self.accept_spectrum('sim',Spectrum(r['name'],[v+m[0] for v in x],y,r['raw'],dict(edge=m[0],z=m[1])),gh=r.get('gh'))
+                        self.accept_spectrum('sim',Spectrum(r['name'],[v+m[0] for v in x],y,r['raw'],dict(edge=m[0],z=m[1])),gh=r.get('gh'),width_source=r.get('width_source'))
                         self.note='结构计算完成，可本地调参。'
                         if j.kind=='auto':
                             if r['fits']:
@@ -695,7 +655,7 @@ class App:
                             else:
                                 self.note='原谱计算完成，未自动拟合。请查看 skipped.txt。'
                                 self.result_note=r['excluded'][0] if r['excluded'] else ''
-                    else:self.install_search(j.result)
+                    else:self.install_search(j.result,bool(j.result.get('quick')))
                 else:
                     self.last_folder=j.folder;self.failure=j.state.get('message','运行异常')
                     self.dirty=False
@@ -723,8 +683,7 @@ class App:
             self.auto.set(1);self.fit_window=tuple(self.best['window'])
             self.set_params(self.best['initial'] if restore else self.best['params'])
             self.note='已恢复搜索前的参数。' if restore else '已采用搜索最低误差组。'
-            if self.best.get('pd'):
-                self.note='已恢复项目基线。' if restore else ('已采用合格解。' if self.best['pd']['selected'] else '最低解仅供诊断。')
+            self.result_note='' if restore else self.boundary_note(self.best)
             self.refresh()
     def stop(self):
         if self.job:self.job.abort.set();self.dirty=False;self.note='正在停止…'
